@@ -1,14 +1,14 @@
 const {test}=require('node:test'),assert=require('node:assert/strict'),path=require('node:path');
 const base=path.resolve(__dirname,'../dist');const replace=(id,exports)=>{require.cache[require.resolve(id)]={exports}};
-let closing='';let auditRows=new Map(),auditFail=false,calls=[],mode='good',draft='O titular pode pedir a eliminação dos dados tratados com consentimento.',judgeFail=false;
+let closing='',clarify='';let auditRows=new Map(),auditFail=false,calls=[],mode='good',draft='O titular pode pedir a eliminação dos dados tratados com consentimento.',judgeFail=false;
 const source='O titular pode pedir a eliminação dos dados tratados com consentimento. A declaração completa de acesso deve ser fornecida em até 15 dias. O vazamento de dados sensíveis pode gerar dano moral presumido neste precedente.';
 const chunk={id:'chunk-1',sourceId:'source-1',version:'source-version',content:source,score:0.8,chapter:'Direitos',areas:['lgpd'],fontes:['LGPD'],published:true};
 replace(path.join(base,'config/env.js'),{env:{ANTHROPIC_API_KEY:'fake',JUDITH_MODEL_HAIKU:'judge-model'}});
 replace(path.join(base,'db/client.js'),{prisma:{knowledgeInteraction:{create:async({data})=>{if(auditFail)throw Error('private-db-error');assert.ok(!auditRows.has(data.id));auditRows.set(data.id,data.payload)},update:async({where,data})=>{if(auditFail)throw Error('private-db-error');auditRows.set(where.id,data.payload)}}}});
 replace(path.join(base,'judith/prompts/principal.js'),{getPrincipalSnapshot:async()=>({text:'EDITORIAL UNCHANGED',version:'editorial-v1'})});
 replace(path.join(base,'judith/conhecimento.js'),{getKnowledgeContext:async q=>({area:'lgpd',searchText:q+' contexto mínimo',chunks:[chunk],text:source})});
-replace('@anthropic-ai/sdk',class{messages={create:async req=>{calls.push(req);if(req.tools?.[0]?.name === "support_verdict"){if(judgeFail)throw Error('private-provider-error');return {id:'judge-id',model:'judge-model',content:mode==='malformed'?[]:[{type:'tool_use',name:'support_verdict',input:{units:[{index:0,supported:mode!=='reject',conversational:false,evidence:[{chunkId:'chunk-1',lineStart:0,lineEnd:0}]}]}}]}}return {id:'generation-id',model:'generation-model',content:[{type:'tool_use',name:'grounded_answer',input:{scopeAnalysis:'mock scope',unsupported:draft.startsWith('SEM_SUPORTE'),answer:draft,closing}}],usage:{input_tokens:1,output_tokens:1}}}}});
-const {validateSupport,verifySupport,SUPPORT_POLICY,conversationalOnly,materializeEvidence,fechamentoConversacional}=require('../dist/knowledge/support.js');
+replace('@anthropic-ai/sdk',class{messages={create:async req=>{calls.push(req);if(req.tools?.[0]?.name === "support_verdict"){if(judgeFail)throw Error('private-provider-error');return {id:'judge-id',model:'judge-model',content:mode==='malformed'?[]:[{type:'tool_use',name:'support_verdict',input:{units:[{index:0,supported:mode!=='reject',conversational:false,evidence:[{chunkId:'chunk-1',lineStart:0,lineEnd:0}]}]}}]}}return {id:'generation-id',model:'generation-model',content:[{type:'tool_use',name:'grounded_answer',input:{scopeAnalysis:'mock scope',unsupported:draft.startsWith('SEM_SUPORTE'),answer:draft,closing,clarify}}],usage:{input_tokens:1,output_tokens:1}}}}});
+const {validateSupport,verifySupport,SUPPORT_POLICY,conversationalOnly,materializeEvidence,fechamentoConversacional,perguntaEsclarecimento}=require('../dist/knowledge/support.js');
 const {askJudith}=require('../dist/judith/claude.js');
 const vote=(quote=source)=>({units:[{index:0,supported:true,conversational:false,evidence:[{chunkId:'chunk-1',quote}]}]});
 test('known scope substitutions rejected even if reviewer incorrectly approves',()=>{
@@ -61,7 +61,7 @@ test('two-question and continuation pipeline, trace privacy, fail closed',async(
  assert.equal(JSON.parse(calls.at(-1).messages[0].content).sources[0].chapter,'Direitos');
  assert.equal(first.area,'lgpd');assert.equal(first.searchQuery,q+' contexto mínimo');assert.equal(first.chunks[0].id,'chunk-1');assert.equal(first.chunks[0].version,'source-version');assert.equal(first.chunks[0].content,source);assert.equal(first.prompt.version,'editorial-v1');assert.equal(first.actualModel,'generation-model');assert.equal(first.stage,'support_passed');
  assert.ok(!JSON.stringify(first).includes('EDITORIAL UNCHANGED'));assert.ok(!('user' in first));
- assert.equal(first.generationPolicy.version,'grounded-generation-v7');
+ assert.equal(first.generationPolicy.version,'grounded-generation-v8');
  const generation=calls.find(c=>c.tools?.[0]?.name === "grounded_answer");assert.equal(generation.system[0].text,'EDITORIAL UNCHANGED');
  assert.ok(generation.system.some(b=>b.text.includes('SOMENTE à pergunta atual')));
  const beforeSentinel=calls.length;draft='SEM_SUPORTE';
@@ -96,4 +96,30 @@ test('fechamento conversacional entra depois da verificação; fechamento com re
  assert.equal(nao.text,draft);
  assert.equal(auditRows.get('closing-2').attempts[0].closingDropped,true);
  closing='';
+});
+
+test('pergunta de esclarecimento sai no lugar da resposta sem verificação; pergunta com conclusão jurídica é falta de suporte',async()=>{
+ for(const ok of ['A compra foi pela internet ou na loja física?','Para te responder certo: faz mais de 30 dias que você recebeu o produto?','Esse funcionário está afastado pelo INSS ou de férias?'])assert.equal(perguntaEsclarecimento(ok),true,ok);
+ for(const nao of ['','A compra foi online','Você sabia que pela lei tem 7 dias para desistir?','Ele deve receber a multa de 40%?','Foi online? Foi presencial? Foi por telefone?'])assert.equal(perguntaEsclarecimento(nao),false,nao);
+ mode='good';judgeFail=false;draft='';closing='';
+ const run=(q,id)=>askJudith({tier:'HAIKU',funcao:'duvida',user:null,history:[],userMessage:q,interactionId:id});
+ clarify='A compra foi pela internet ou na loja física?';
+ const antes=calls.length;
+ const r=await run('Cliente quer devolver um produto, sou obrigado?','clarify-1');
+ assert.equal(r.text,clarify);assert.equal(r.clarify,true);
+ assert.equal(calls.length,antes+1,'sem chamada ao verificador');
+ assert.equal(auditRows.get('clarify-1').stage,'clarification');
+ clarify='Você sabia que pela lei tem 7 dias para desistir?';
+ await assert.rejects(run('Cliente quer devolver um produto, sou obrigado?','clarify-2'),e=>e.code==='SUPPORT_INSUFFICIENT');
+ assert.equal(auditRows.get('clarify-2').stage,'generation_no_support');
+ clarify='';draft='O titular pode pedir a eliminação dos dados tratados com consentimento.';
+});
+
+test('orientação da dúvida editável entra depois do contrato fixo; vazia, vale a reserva',()=>{
+ const {montarPoliticaDuvida,GROUNDED_GENERATION_CONTRACT,ORIENTACAO_DUVIDA_RESERVA}=require('../dist/knowledge/generation.js');
+ assert.ok(montarPoliticaDuvida().startsWith(GROUNDED_GENERATION_CONTRACT));
+ assert.ok(montarPoliticaDuvida().endsWith(ORIENTACAO_DUVIDA_RESERVA));
+ assert.ok(montarPoliticaDuvida('  ').endsWith(ORIENTACAO_DUVIDA_RESERVA));
+ assert.ok(montarPoliticaDuvida('MINHA ORIENTACAO').endsWith('MINHA ORIENTACAO'));
+ assert.ok(GROUNDED_GENERATION_CONTRACT.includes('clarify'));
 });

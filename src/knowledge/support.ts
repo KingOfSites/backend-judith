@@ -21,6 +21,16 @@ export function conversationalOnly(unit: string): boolean {
 // de suporte, então só é aceito se não puder carregar regra jurídica: curto, sem número, sem
 // referência legal e sem verbo de dever/poder/proibir. Qualquer coisa fora disso é descartada.
 const TERMO_JURIDICO = /\b(lei|leis|art|arts|artigo|artigos|inciso|par[aá]grafo|clt|cdc|c[oó]digo|s[uú]mula|decreto|portaria|prazo|prazos|dia|dias|m[eê]s|meses|ano|anos|multa|multas|indeniza\w*|pode|podem|n[aã]o pode|deve|devem|obrigat[oó]ri\w*|proib\w*|permit\w*|ilegal|legal|crime|direito|direitos|justa causa|rescis\w*|demiss\w*|contrato|contratos|cl[aá]usula\w*|imposto\w*|tribut\w*|processo|a[cç][aã]o judicial|juiz|ju[ií]zo|recurso|garantia|f[eé]rias|fgts|inss|sal[aá]rio\w*)\b/iu;
+// Pergunta de esclarecimento ao cliente (campo clarify). Também não passa pela verificação, então
+// não pode trazer conclusão jurídica: sem lei/artigo, sem verbo de dever/poder/proibir, sem multa ou
+// indenização. Número e tempo são permitidos ("faz mais de 30 dias?"), porque a pergunta depende deles.
+const TERMO_CONCLUSIVO = /\b(lei|leis|art|arts|artigo|artigos|inciso|par[aá]grafo|clt|cdc|c[oó]digo|s[uú]mula|decreto|portaria|multa|multas|indeniza\w*|pode|podem|n[aã]o pode|deve|devem|obrigat[oó]ri\w*|proib\w*|permit\w*|ilegal|legal|crime|tem direito|direito a)\b/iu;
+export function perguntaEsclarecimento(texto: string): boolean {
+  const t = texto.replace(/[*_]/g, "").trim();
+  if (!t || t.length > 300 || !/\?$/.test(t) || /[§%]/.test(t) || TERMO_CONCLUSIVO.test(t)) return false;
+  return t.split(/[.!?]+\s+/).filter(Boolean).length <= 2;
+}
+
 export function fechamentoConversacional(texto: string): boolean {
   const t = texto.replace(/[*_]/g, "").trim();
   if (!t || t.length > 280 || /\d/.test(t) || /[§%]/.test(t) || TERMO_JURIDICO.test(t)) return false;
