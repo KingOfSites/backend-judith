@@ -38,40 +38,91 @@ export function fechamentoConversacional(texto: string): boolean {
   return t.split(/[.!?]+\s+/).filter(Boolean).length <= 3;
 }
 
+export const normalizarFrase = (s: string) => s.replace(/[*_]/g, "").replace(/[—–]/g, "-").replace(/\s+/g, " ").trim();
+const fraseSegura = (f: string) => f.length <= 400 && !/\d/.test(f) && !/[§%]/.test(f) && !TERMO_CONCLUSIVO.test(f);
+
+// Frases de conversa liberadas pelo fundador na Orientação da dúvida (seção "FRASES DE CONVERSA" e o
+// fecho padrão do item "Encerre ..."): saem da verificação de suporte sem pedir prova, linha a linha.
+// A lista é lida do texto do painel, nunca do código (regra: conteúdo é do fundador). Cada frase ainda
+// passa pelo filtro de segurança: sem número, sem lei/artigo, sem verbo de dever ou conclusão jurídica.
+export function frasesLiberadas(orientacao?: string | null): string[] {
+  const texto = orientacao ?? "";
+  const inicio = texto.search(/^\s*FRASES DE CONVERSA\b/imu);
+  if (inicio < 0) return [];
+  const resto = texto.slice(inicio);
+  const fim = resto.search(/\n\s*\n\s*[\p{Lu}][\p{Lu} ]{3,}\n/u);
+  const secao = fim > 0 ? resto.slice(0, fim) : resto;
+  const frases = new Set<string>();
+  for (const m of [...secao.matchAll(/"([^"\n]{2,400})"/g), ...texto.matchAll(/^.*\b(?:encerr\w*|fech\w*)\b.*?"([^"\n]{20,400})".*$/gimu)]) {
+    const frase = normalizarFrase(m[1]!);
+    if (frase && fraseSegura(frase)) frases.add(frase);
+  }
+  return [...frases];
+}
+
+// Tira de uma unidade as linhas que são exatamente uma frase liberada; devolve o que sobra para verificar.
+export function semFrasesLiberadas(unidade: string, liberadas: string[]): string {
+  if (!liberadas.length) return unidade;
+  return unidade.split("\n").filter(l => !liberadas.includes(normalizarFrase(l))).join("\n").trim();
+}
+
+// Linha de tom que o modelo inventou fora da lista ("Abrir um MEI é bem direto:"): uma linha curta, sem
+// número, sem termo jurídico e sem verbo de dever. Quando SÓ isso foi barrado, a linha sai da resposta e o
+// resto (já aprovado unidade a unidade) segue sem 2ª tentativa. Pedido do fundador em 24/11/2026.
+const TERMO_DE_DEVER = /\b(precis\w*|tem que|t[eê]m que|necess\w*|exig\w*|respons\w*|cabe|cab[ií]vel|v[aá]lid\w*|inv[aá]lid\w*|nul\w*|cancel\w*|registr\w*|pag\w*|receb\w*|cobr\w*|demit\w*|dispens\w*|assin\w*|notific\w*)\b/iu;
+export function linhaDeTom(texto: string): boolean {
+  const t = texto.replace(/[*_]/g, "").trim();
+  if (!t || t.length > 160 || /\n/.test(t) || /\d/.test(t) || /[§%]/.test(t) || TERMO_JURIDICO.test(t) || TERMO_DE_DEVER.test(t)) return false;
+  if (/^(?:[-•*]|\d+[.)])\s/.test(t) || !/[.!?:]$/.test(t)) return false;
+  return t.split(/[.!?]+\s+/).filter(Boolean).length <= 2;
+}
+
+type VotoUnidade = { index: number; supported: boolean; conversational?: boolean; evidence?: { chunkId: string; quote: string }[]; analysis?: string };
+
+// Marcador de lista ("1.", "2)", "•", "-") no começo da linha não é quantidade: não precisa aparecer na prova.
+const semMarcadorDeLista = (unit: string) => unit.replace(/^\s*(?:\d{1,2}[.)]|[-•*])\s+/gmu, "");
+
+// Motivo pelo qual uma unidade não tem suporte, ou null quando aprovada. O texto do motivo vai para o
+// registro (painel) e para a 2ª tentativa; não cita dado pessoal, só a regra que falhou.
+export function motivoDaUnidade(unit: string, chunks: Candidate[], r: VotoUnidade | undefined, question = ""): string | null {
+  if (!r) return "A verificação não devolveu veredicto único para esta unidade.";
+  if (r.supported !== true) return "Afirmações sem suporte integral ou com escopo diferente das fontes.";
+  if (!Array.isArray(r.evidence)) return "Veredicto sem lista de evidências.";
+  // Only a narrow fixed set of greetings can bypass evidence; no model-controlled bypass.
+  if (!r.evidence.length) return r.conversational === true && conversationalOnly(unit) ? null : "Unidade sem trecho de prova e fora das frases de conversa permitidas.";
+  if (!r.evidence.every(e => typeof e.quote === "string" && e.quote.trim().length >= 12 && chunks.some(c => c.id === e.chunkId && c.content.includes(e.quote)))) return "O trecho de prova apontado não existe nos blocos ou tem menos de 12 caracteres.";
+  // A nested block can omit its parent subject in its body. Do not allow a
+  // citation from an accident chapter to silently support a rule about vício.
+  if (/v[íi]cio/i.test(question + "\n" + unit) && !/acidente de consumo|fato do produto/i.test(unit) && r.evidence.some(e => /acidente de consumo/i.test(chunks.find(c => c.id === e.chunkId)?.chapter ?? ""))) return "Regra do capítulo de acidente de consumo usada para vício do produto.";
+  const quotes = r.evidence.map(e => e.quote).join(" ");
+  // The real-provider audit approved this legal equivalence despite no source.
+  if (/esquecimento/i.test(unit) && !/esquecimento/i.test(quotes)) return "A unidade fala em esquecimento e o trecho de prova não.";
+  const quantities = semMarcadorDeLista(unit).match(/\d+(?:[.,]\d+)*/g) || [];
+  const quoteNumbers: string[] = quotes.match(/\d+(?:[.,]\d+)*/g) ?? [];
+  const faltando = [...new Set(quantities.filter(n => !quoteNumbers.includes(n)))];
+  if (faltando.length) return `Número ${faltando.map(n => `"${n}"`).join(", ")} da unidade não aparece no trecho de prova.`;
+  if (/\bmaioria\b/i.test(unit) && !/\bmaioria\b/i.test(quotes)) return "\"Maioria\" afirmado sem o termo no trecho de prova.";
+  if (/[úu]nica exce[cç][aã]o/i.test(unit) && !/[úu]nica exce[cç][aã]o/i.test(quotes)) return "\"Única exceção\" afirmado sem o termo no trecho de prova.";
+  // A source with two possible starting events does not establish precedence.
+  for (const ordering of [/(?:o que (?:for|ocorrer|vier|acontecer) (?:por [úu]ltimo|posterior|mais tarde|depois)|(?:evento|fato) mais recente)/i, /o que (?:for|ocorrer|vier|acontecer) (?:primeiro|anterior|mais cedo|antes)/i]) {
+    if (ordering.test(unit) && !ordering.test(quotes)) return "Ordem de precedência entre eventos afirmada sem estar no trecho de prova.";
+  }
+  // Regression guardrails for known scope substitutions, independent of the judge's vote.
+  const deletion = /elimin|apag|exclu/i;
+  if (deletion.test(unit) && /\d+\s*(?:\*\*)?\s*dias/i.test(unit) &&
+      !quotes.split(/[.!?\n]/).some(sentence => deletion.test(sentence) && /\d+\s*(?:\*\*)?\s*dias/i.test(sentence))) return "Prazo em dias associado à exclusão sem frase literal que sustente essa aplicação.";
+  if (/recus/i.test(unit) && /presumid|autom[aá]tic/i.test(unit) &&
+      !quotes.split(/[.!?\n]/).some(sentence => /recus/i.test(sentence) && /presumid|autom[aá]tic/i.test(sentence))) return "Recusa tratada como presumida/automática sem frase literal que sustente.";
+  return null;
+}
+
 export function validateSupport(text: string, chunks: Candidate[], verdict: unknown, question = ""): boolean {
   const units = text.split(/\n\s*\n/).filter(s => s.trim());
-  const v = verdict as { units?: { index: number; supported: boolean; conversational: boolean; evidence: { chunkId: string; quote: string }[] }[] };
+  const v = verdict as { units?: VotoUnidade[] };
   if (!Array.isArray(v?.units) || v.units.length !== units.length || !units.length) return false;
   return units.every((unit, i) => {
     const matches = v.units!.filter(x => x.index === i);
-    if (matches.length !== 1) return false;
-    const r = matches[0]!;
-    if (r.supported !== true || !Array.isArray(r.evidence)) return false;
-    // Only a narrow fixed set of greetings can bypass evidence; no model-controlled bypass.
-    if (!r.evidence.length) return r.conversational === true && conversationalOnly(unit);
-    if (!r.evidence.every(e => typeof e.quote === "string" && e.quote.trim().length >= 12 && chunks.some(c => c.id === e.chunkId && c.content.includes(e.quote)))) return false;
-    // A nested block can omit its parent subject in its body. Do not allow a
-    // citation from an accident chapter to silently support a rule about vício.
-    if (/v[íi]cio/i.test(question + "\n" + unit) && !/acidente de consumo|fato do produto/i.test(unit) && r.evidence.some(e => /acidente de consumo/i.test(chunks.find(c => c.id === e.chunkId)?.chapter ?? ""))) return false;
-    const quotes = r.evidence.map(e => e.quote).join(" ");
-    // The real-provider audit approved this legal equivalence despite no source.
-    if (/esquecimento/i.test(unit) && !/esquecimento/i.test(quotes)) return false;
-    const quantities = unit.match(/\d+(?:[.,]\d+)*/g) || [];
-    const quoteNumbers: string[] = quotes.match(/\d+(?:[.,]\d+)*/g) ?? [];
-    if (quantities.some(n => !quoteNumbers.includes(n))) return false;
-    if (/\bmaioria\b/i.test(unit) && !/\bmaioria\b/i.test(quotes)) return false;
-    if (/[úu]nica exce[cç][aã]o/i.test(unit) && !/[úu]nica exce[cç][aã]o/i.test(quotes)) return false;
-    // A source with two possible starting events does not establish precedence.
-    for (const ordering of [/(?:o que (?:for|ocorrer|vier|acontecer) (?:por [úu]ltimo|posterior|mais tarde|depois)|(?:evento|fato) mais recente)/i, /o que (?:for|ocorrer|vier|acontecer) (?:primeiro|anterior|mais cedo|antes)/i]) {
-      if (ordering.test(unit) && !ordering.test(quotes)) return false;
-    }
-    // Regression guardrails for known scope substitutions, independent of the judge's vote.
-    const deletion = /elimin|apag|exclu/i;
-    if (deletion.test(unit) && /\d+\s*(?:\*\*)?\s*dias/i.test(unit) &&
-        !quotes.split(/[.!?\n]/).some(sentence => deletion.test(sentence) && /\d+\s*(?:\*\*)?\s*dias/i.test(sentence))) return false;
-    if (/recus/i.test(unit) && /presumid|autom[aá]tic/i.test(unit) &&
-        !quotes.split(/[.!?\n]/).some(sentence => /recus/i.test(sentence) && /presumid|autom[aá]tic/i.test(sentence))) return false;
-    return true;
+    return matches.length === 1 && motivoDaUnidade(unit, chunks, matches[0], question) === null;
   });
 }
 
@@ -108,13 +159,15 @@ export async function verifySupport(question: string, userHistory: string[], ans
     const materialized = materializeEvidence(blocks[0]!.input, sources);
     const supported = validateSupport(answer, chunks, materialized, question);
     // Store validated evidence identifiers only, not another copy of the draft/user text.
-    const checked = materialized as { units?: { index: number; supported: boolean; evidence?: { chunkId: string; quote: string }[] }[] };
+    const checked = materialized as { units?: VotoUnidade[] };
     const evidence = supported ? checked.units!.map(u => ({index:u.index,chunkIds:u.evidence!.map(e => e.chunkId)})) : [];
     // Transient repair feedback, not stored in the audit (may quote draft text).
     const units = answer.split(/\n\s*\n/).filter(s => s.trim());
     const feedback = supported ? [] : units.flatMap((unit, index) => {
-      const vote = checked.units?.find(u => u.index === index);
-      if (vote && validateSupport(unit, chunks, { units: [{ ...vote, index: 0 }] }, question)) return [];
+      const votos = checked.units?.filter(u => u.index === index) ?? [];
+      const vote = votos.length === 1 ? votos[0] : undefined;
+      const motivo = motivoDaUnidade(unit, chunks, vote, question);
+      if (motivo === null) return [];
       const quotes = vote?.evidence?.map(e => e.quote).join(" ") ?? "";
       if (/v[íi]cio/i.test(question + "\n" + unit) && !/acidente de consumo|fato do produto/i.test(unit) && vote?.evidence?.some(e => /acidente de consumo/i.test(chunks.find(c => c.id === e.chunkId)?.chapter ?? ""))) {
         return [{ index, reason: "SOURCE_SCOPE_CONFLICT", detail: "Uma regra do capítulo de acidente de consumo foi usada para responder sobre vício do produto. Remova as condições que dependem daquele capítulo. Use apenas suporte pertinente ao vício; não tente renomear o assunto para contornar o limite." }];
@@ -122,7 +175,7 @@ export async function verifySupport(question: string, userHistory: string[], ans
       if (/elimin|apag|exclu/i.test(unit) && /\d+\s*(?:\*\*)?\s*dias/i.test(unit) && !quotes.split(/[.!?\n]/).some(sentence => /elimin|apag|exclu/i.test(sentence) && /\d+\s*(?:\*\*)?\s*dias/i.test(sentence))) {
         return [{ index, reason: "DELETION_DEADLINE_SCOPE", detail: "O prazo em dias foi associado à exclusão sem frase literal que sustente essa aplicação. Remova esse prazo da resposta. Preserve somente o núcleo da pergunta que tenha suporte independente; não substitua por outro prazo." }];
       }
-      return [{ index, reason: vote?.supported === false ? "Afirmações sem suporte integral ou com escopo diferente das fontes." : "Evidência literal incompleta, número/termo sem fonte ou unidade conversacional não permitida.", detail: vote && "analysis" in vote && typeof vote.analysis === "string" ? vote.analysis.slice(0, 1200) : "" }];
+      return [{ index, reason: motivo, detail: typeof vote?.analysis === "string" ? vote.analysis.slice(0, 1200) : "" }];
     });
     return { supported, requestId: response.id, model: response.model, policyVersion: SUPPORT_POLICY_VERSION, sourceIds: sources.map(c => c.id), excludedSourceIds, evidence, metrics, feedback };
   } catch { throw Object.assign(new KnowledgeSearchError("SUPPORT_UNAVAILABLE"), { verificationMetrics: { ...metrics, latencyMs: Date.now() - started } }); }

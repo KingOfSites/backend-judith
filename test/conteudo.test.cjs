@@ -58,7 +58,7 @@ test('respostas consultam base somente em duvida e preservam prompts/perfil', as
   let searches = 0;
   require.cache[require.resolve(path.join(base, 'judith/conhecimento.js'))] = { exports: { getKnowledgeContext: async question => { searches++; assert.equal(question, 'pergunta simulada'); return {text:'Material de referência teste',area:'civil',searchText:question,chunks:[]}; } } };
   require.cache[require.resolve(path.join(base, 'knowledge/audit.js'))] = {exports:{writeAudit:async()=>{}}};
-  require.cache[require.resolve(path.join(base, 'knowledge/support.js'))] = {exports:{verifySupport:async()=>({supported:true}),SUPPORT_POLICY_VERSION:'test'}};
+  require.cache[require.resolve(path.join(base, 'knowledge/support.js'))] = {exports:{...require(path.join(base, 'knowledge/support.js')),verifySupport:async()=>({supported:true}),SUPPORT_POLICY_VERSION:'test'}};
   const { askJudith } = fresh('judith/claude.js');
   for (const funcao of ['duvida', 'redacao', 'analise']) {
     const result = await askJudith({ tier: 'HAIKU', funcao, user: null, history: [], userMessage: 'pergunta simulada' });

@@ -1,14 +1,15 @@
 const {test}=require('node:test'),assert=require('node:assert/strict'),path=require('node:path');
 const base=path.resolve(__dirname,'../dist');const replace=(id,exports)=>{require.cache[require.resolve(id)]={exports}};
-let closing='',clarify='';let auditRows=new Map(),auditFail=false,calls=[],mode='good',draft='O titular pode pedir a eliminação dos dados tratados com consentimento.',judgeFail=false;
+let closing='',clarify='',orientacao='';let auditRows=new Map(),auditFail=false,calls=[],mode='good',draft='O titular pode pedir a eliminação dos dados tratados com consentimento.',judgeFail=false;
 const source='O titular pode pedir a eliminação dos dados tratados com consentimento. A declaração completa de acesso deve ser fornecida em até 15 dias. O vazamento de dados sensíveis pode gerar dano moral presumido neste precedente.';
 const chunk={id:'chunk-1',sourceId:'source-1',version:'source-version',content:source,score:0.8,chapter:'Direitos',areas:['lgpd'],fontes:['LGPD'],published:true};
 replace(path.join(base,'config/env.js'),{env:{ANTHROPIC_API_KEY:'fake',JUDITH_MODEL_HAIKU:'judge-model'}});
 replace(path.join(base,'db/client.js'),{prisma:{knowledgeInteraction:{create:async({data})=>{if(auditFail)throw Error('private-db-error');assert.ok(!auditRows.has(data.id));auditRows.set(data.id,data.payload)},update:async({where,data})=>{if(auditFail)throw Error('private-db-error');auditRows.set(where.id,data.payload)}}}});
 replace(path.join(base,'judith/prompts/principal.js'),{getPrincipalSnapshot:async()=>({text:'EDITORIAL UNCHANGED',version:'editorial-v1'})});
+replace(path.join(base,'regras/repository.js'),{carregarRegras:async()=>({config:{orientacaoDuvida:orientacao}})});
 replace(path.join(base,'judith/conhecimento.js'),{getKnowledgeContext:async q=>({area:'lgpd',searchText:q+' contexto mínimo',chunks:[chunk],text:source})});
-replace('@anthropic-ai/sdk',class{messages={create:async req=>{calls.push(req);if(req.tools?.[0]?.name === "support_verdict"){if(judgeFail)throw Error('private-provider-error');return {id:'judge-id',model:'judge-model',content:mode==='malformed'?[]:[{type:'tool_use',name:'support_verdict',input:{units:[{index:0,supported:mode!=='reject',conversational:false,evidence:[{chunkId:'chunk-1',lineStart:0,lineEnd:0}]}]}}]}}return {id:'generation-id',model:'generation-model',content:[{type:'tool_use',name:'grounded_answer',input:{scopeAnalysis:'mock scope',unsupported:draft.startsWith('SEM_SUPORTE'),answer:draft,closing,clarify}}],usage:{input_tokens:1,output_tokens:1}}}}});
-const {validateSupport,verifySupport,SUPPORT_POLICY,conversationalOnly,materializeEvidence,fechamentoConversacional,perguntaEsclarecimento}=require('../dist/knowledge/support.js');
+replace('@anthropic-ai/sdk',class{messages={create:async req=>{calls.push(req);if(req.tools?.[0]?.name === "support_verdict"){if(judgeFail)throw Error('private-provider-error');const n=JSON.parse(req.messages[0].content).units.length;return {id:'judge-id',model:'judge-model',content:mode==='malformed'?[]:[{type:'tool_use',name:'support_verdict',input:{units:Array.from({length:n},(_,i)=>({index:i,supported:mode==='reject'?false:mode==='reject-first'?i!==0:true,conversational:false,evidence:[{chunkId:'chunk-1',lineStart:0,lineEnd:0}]}))}}]}}return {id:'generation-id',model:'generation-model',content:[{type:'tool_use',name:'grounded_answer',input:{scopeAnalysis:'mock scope',unsupported:draft.startsWith('SEM_SUPORTE'),answer:draft,closing,clarify}}],usage:{input_tokens:1,output_tokens:1}}}}});
+const {validateSupport,verifySupport,SUPPORT_POLICY,conversationalOnly,materializeEvidence,fechamentoConversacional,perguntaEsclarecimento,frasesLiberadas,semFrasesLiberadas,linhaDeTom,motivoDaUnidade}=require('../dist/knowledge/support.js');
 const {askJudith}=require('../dist/judith/claude.js');
 const vote=(quote=source)=>({units:[{index:0,supported:true,conversational:false,evidence:[{chunkId:'chunk-1',quote}]}]});
 test('known scope substitutions rejected even if reviewer incorrectly approves',()=>{
@@ -139,4 +140,89 @@ test('cumprimento e fecho escritos dentro de answer saem da verificação e volt
  const judged=JSON.parse(calls.at(-1).messages[0].content);assert.deepEqual(judged.units,[core]);
  assert.equal(auditRows.get('abertura-1').stage,'support_passed');
  draft='O titular pode pedir a eliminação dos dados tratados com consentimento.';
+});
+
+const ORIENTACAO_LH=`FORMATO DA RESPOSTA DA DÚVIDA (WhatsApp)
+1. Na primeira resposta da conversa, a primeira linha é SÓ o cumprimento ("Oi!").
+5. Se os blocos trouxerem o que fazer, feche com "Próximos passos:" em até 3 itens práticos.
+7. Encerre SEMPRE com exatamente este texto, sem trocar por outra oferta de ajuda: "Ficou alguma dúvida? Posso te ajudar em mais alguma coisa? Lembrando que o que eu trago aqui são informações de caráter educativo — elas não substituem a consulta a um advogado nos casos mais complexos."
+8. Nunca diga "o que eu faria no seu lugar".
+
+FRASES DE CONVERSA (use SÓ estas, do jeito que estão)
+- Cumprimento (primeira linha, sozinho): "Oi!" · "Olá!"
+- Abertura: "Boa pergunta, deixa eu te explicar." · "Vou te ajudar com isso." · "Vamos lá:"
+- Acolhimento: "Entendo, situação chata." · "Calma, vamos buscar uma solução."
+- Simplicidade: "É mais simples do que parece:" — SÓ quando os blocos não trouxerem risco.
+- Antes dos passos: "Próximos passos:"
+- Perigosa, não pode passar: "Você tem direito a 30 dias de aviso." · "A lei garante isso."
+- Fecho: o texto do item 7, exatamente.
+
+PERGUNTA DE ESCLARECIMENTO
+- Ex.: "A venda foi na loja ou pela internet?"`;
+const FECHO_LH='Ficou alguma dúvida? Posso te ajudar em mais alguma coisa? Lembrando que o que eu trago aqui são informações de caráter educativo — elas não substituem a consulta a um advogado nos casos mais complexos.';
+
+test('frases liberadas vêm só da seção FRASES DE CONVERSA e do fecho do item 7; frase com número ou conclusão jurídica não entra',()=>{
+ const l=frasesLiberadas(ORIENTACAO_LH);
+ for(const f of['Oi!','Olá!','Boa pergunta, deixa eu te explicar.','Vamos lá:','Entendo, situação chata.','É mais simples do que parece:','Próximos passos:'])assert.ok(l.includes(f),f);
+ assert.ok(l.includes(FECHO_LH.replace('—','-')),'fecho do item 7');
+ assert.ok(!l.includes('Você tem direito a 30 dias de aviso.'));assert.ok(!l.includes('A lei garante isso.'));
+ assert.ok(!l.includes('A venda foi na loja ou pela internet?'));assert.ok(!l.includes('o que eu faria no seu lugar'));
+ assert.deepEqual(frasesLiberadas(''),[]);assert.deepEqual(frasesLiberadas(null),[]);
+ assert.equal(semFrasesLiberadas('Oi!\n*Boa pergunta, deixa eu te explicar.*\nPode, desde que haja contrato.',l),'Pode, desde que haja contrato.');
+ assert.equal(semFrasesLiberadas('Próximos passos:\n1. Peça por escrito.',l),'1. Peça por escrito.');
+ assert.equal(semFrasesLiberadas('Oi!\nVamos lá:',l),'');
+ assert.equal(semFrasesLiberadas('Oi! Abrir um MEI é bem direto:',l),'Oi! Abrir um MEI é bem direto:');
+});
+
+test('numeração de lista não é quantidade; número de verdade continua exigindo prova, com motivo nomeado',()=>{
+ const lista='1. Acesse o portal do empreendedor.\n2. Escolha a atividade.\n3. Confira o grau de risco.';
+ const chunkLista={...chunk,content:'Acesse o portal do empreendedor, escolha a atividade e confira o grau de risco.'};
+ const voto=q=>({index:0,supported:true,conversational:false,evidence:[{chunkId:'chunk-1',quote:q}]});
+ assert.equal(motivoDaUnidade(lista,[chunkLista],voto(chunkLista.content)),null);
+ assert.ok(validateSupport(lista,[chunkLista],{units:[voto(chunkLista.content)]}));
+ assert.match(motivoDaUnidade('1. O prazo é de 15 dias.',[chunkLista],voto(chunkLista.content)),/"15"/);
+ assert.match(motivoDaUnidade(lista,[chunkLista],{index:0,supported:false,conversational:false,evidence:[]}),/sem suporte/);
+ assert.match(motivoDaUnidade(lista,[chunkLista],undefined),/veredicto/);
+});
+
+test('linha de tom: curta, sem número, sem termo jurídico nem verbo de dever',()=>{
+ for(const t of['Oi! Abrir um MEI é bem direto:','O passo a passo pra abrir MEI é simples:','Que bom que perguntou!'])assert.ok(linhaDeTom(t),t);
+ for(const t of['Você precisa registrar o funcionário.','O prazo é curto:','Pode pedir a rescisão.','Oi! Abrir um MEI leva 2 dias:','Uma linha.\nOutra linha.','Sem pontuação no fim','- Item de lista sem prova.'])assert.ok(!linhaDeTom(t),t);
+});
+
+test('frases da Orientação saem da verificação linha a linha e voltam; fecho não duplica com closing',async()=>{
+ mode='good';judgeFail=false;clarify='';orientacao=ORIENTACAO_LH;closing=FECHO_LH;calls=[];
+ const core='O titular pode pedir a eliminação dos dados tratados com consentimento.';
+ draft='Oi!\nBoa pergunta, deixa eu te explicar.\n\n'+core+'\n\nPróximos passos:\n- Peça a eliminação dos dados tratados com consentimento.\n\n'+FECHO_LH;
+ const r=await askJudith({tier:'HAIKU',funcao:'duvida',user:null,history:[],userMessage:'Cliente pode pedir para apagar os dados?',interactionId:'liberadas-1'});
+ assert.equal(r.text,draft);assert.equal(r.tentativas,1);
+ const judged=JSON.parse(calls.at(-1).messages[0].content);assert.deepEqual(judged.units,[core,'- Peça a eliminação dos dados tratados com consentimento.']);
+ assert.equal(auditRows.get('liberadas-1').stage,'support_passed');assert.equal(auditRows.get('liberadas-1').generationPolicy.frasesLiberadas,frasesLiberadas(ORIENTACAO_LH).length);
+ orientacao='';closing='';draft='O titular pode pedir a eliminação dos dados tratados com consentimento.';
+});
+
+test('só frase de tom barrada: sai da resposta e aprova sem 2ª chamada; afirmação barrada ainda vai pra 2ª tentativa',async()=>{
+ judgeFail=false;clarify='';closing='';orientacao=ORIENTACAO_LH;mode='reject-first';calls=[];
+ const core='O titular pode pedir a eliminação dos dados tratados com consentimento.';
+ draft='Oi!\n\nAbrir um MEI é bem direto:\n\n'+core;
+ const r=await askJudith({tier:'HAIKU',funcao:'duvida',user:null,history:[],userMessage:'Como abrir?',interactionId:'tom-1'});
+ assert.equal(r.text,'Oi!\n\n'+core);assert.equal(r.tentativas,1);
+ assert.equal(calls.filter(c=>c.tools?.[0]?.name==='grounded_answer').length,1,'uma geração só');
+ const audit=auditRows.get('tom-1');assert.equal(audit.stage,'support_passed');
+ assert.equal(audit.attempts[0].rejeitadas[0].unidade,'Abrir um MEI é bem direto:');assert.equal(audit.attempts[0].rejeitadas[0].descartada,true);
+ assert.equal(audit.attempts[0].verification.aprovadaAposDescarte,1);
+ calls=[];draft='Você precisa registrar o funcionário.\n\n'+core;
+ await assert.rejects(askJudith({tier:'HAIKU',funcao:'duvida',user:null,history:[],userMessage:'Como abrir?',interactionId:'tom-2'}),e=>e.code==='SUPPORT_INSUFFICIENT');
+ assert.equal(calls.filter(c=>c.tools?.[0]?.name==='grounded_answer').length,2,'duas gerações');
+ assert.equal(auditRows.get('tom-2').attempts.length,2);assert.ok(!auditRows.get('tom-2').attempts[0].rejeitadas[0].descartada);
+ assert.match(JSON.parse(calls.at(-2).messages.at(-1).content).instruction,/não repita o mesmo conteúdo/);
+ // resposta só de frase de tom: descartar tudo não é resposta, segue pra 2ª tentativa e cai
+ calls=[];draft='Abrir um MEI é bem direto:';
+ await assert.rejects(askJudith({tier:'HAIKU',funcao:'duvida',user:null,history:[],userMessage:'Como abrir?',interactionId:'tom-3'}),e=>e.code==='SUPPORT_INSUFFICIENT');
+ assert.equal(calls.filter(c=>c.tools?.[0]?.name==='grounded_answer').length,2);
+ // afirmação solta no fim, sem pergunta, é verificada (não passa como fecho)
+ mode='good';draft='Oi!\n\n'+core+'\n\nPeça a eliminação dos dados tratados com consentimento.';
+ await askJudith({tier:'HAIKU',funcao:'duvida',user:null,history:[],userMessage:'Como apagar?',interactionId:'tom-4'});
+ assert.deepEqual(JSON.parse(calls.at(-1).messages[0].content).units,[core,'Peça a eliminação dos dados tratados com consentimento.']);
+ mode='good';orientacao='';draft='O titular pode pedir a eliminação dos dados tratados com consentimento.';
 });

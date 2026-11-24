@@ -85,7 +85,7 @@ async function main() {
   replace(base + 'evolution/media.js', { downloadMediaBase64: deny });
   replace(base + 'judith/whisper.js', { transcreverAudio: deny });
   replace(base + 'knowledge/audit.js', {writeAudit:async(id,payload)=>{ if(state.traceFail || state.traceLateFail && payload.stage==='support_passed') throw new (require(base+'knowledge/errors.js').KnowledgeSearchError)('TRACE_UNAVAILABLE'); }});
-  replace(base + 'knowledge/support.js', {SUPPORT_POLICY_VERSION:'test',verifySupport:async()=>{
+  replace(base + 'knowledge/support.js', {...require(base + 'knowledge/support.js'),SUPPORT_POLICY_VERSION:'test',verifySupport:async()=>{
     state.verifications = (state.verifications || 0) + 1;
     if(state.supportFail || state.supportSecondFail && state.verifications === 2) throw new (require(base+'knowledge/errors.js').KnowledgeSearchError)('SUPPORT_UNAVAILABLE');
     return {supported:!state.supportRejected && !(state.supportRejectedOnce && state.verifications === 1)};
