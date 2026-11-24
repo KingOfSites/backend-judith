@@ -151,10 +151,10 @@ const ORIENTACAO_LH=`FORMATO DA RESPOSTA DA DÚVIDA (WhatsApp)
 FRASES DE CONVERSA (use SÓ estas, do jeito que estão)
 - Cumprimento (primeira linha, sozinho): "Oi!" · "Olá!"
 - Abertura: "Boa pergunta, deixa eu te explicar." · "Vou te ajudar com isso." · "Vamos lá:"
-- Acolhimento: "Entendo, situação chata." · "Calma, vamos buscar uma solução."
+- Acolhimento: "Entendo, situação chata." · "Que situação difícil, entendo que deve estar pesado isso." · "Calma, vamos buscar uma solução."
 - Simplicidade: "É mais simples do que parece:" — SÓ quando os blocos não trouxerem risco.
 - Antes dos passos: "Próximos passos:"
-- Perigosa, não pode passar: "Você tem direito a 30 dias de aviso." · "A lei garante isso."
+- Perigosa, não pode passar: "Você tem direito a 30 dias de aviso." · "A lei garante isso." · "Você deve pagar a multa."
 - Fecho: o texto do item 7, exatamente.
 
 PERGUNTA DE ESCLARECIMENTO
@@ -163,9 +163,9 @@ const FECHO_LH='Ficou alguma dúvida? Posso te ajudar em mais alguma coisa? Lemb
 
 test('frases liberadas vêm só da seção FRASES DE CONVERSA e do fecho do item 7; frase com número ou conclusão jurídica não entra',()=>{
  const l=frasesLiberadas(ORIENTACAO_LH);
- for(const f of['Oi!','Olá!','Boa pergunta, deixa eu te explicar.','Vamos lá:','Entendo, situação chata.','É mais simples do que parece:','Próximos passos:'])assert.ok(l.includes(f),f);
+ for(const f of['Oi!','Olá!','Boa pergunta, deixa eu te explicar.','Vamos lá:','Entendo, situação chata.','Que situação difícil, entendo que deve estar pesado isso.','É mais simples do que parece:','Próximos passos:'])assert.ok(l.includes(f),f);
  assert.ok(l.includes(FECHO_LH.replace('—','-')),'fecho do item 7');
- assert.ok(!l.includes('Você tem direito a 30 dias de aviso.'));assert.ok(!l.includes('A lei garante isso.'));
+ assert.ok(!l.includes('Você tem direito a 30 dias de aviso.'));assert.ok(!l.includes('A lei garante isso.'));assert.ok(!l.includes('Você deve pagar a multa.'));
  assert.ok(!l.includes('A venda foi na loja ou pela internet?'));assert.ok(!l.includes('o que eu faria no seu lugar'));
  assert.deepEqual(frasesLiberadas(''),[]);assert.deepEqual(frasesLiberadas(null),[]);
  assert.equal(semFrasesLiberadas('Oi!\n*Boa pergunta, deixa eu te explicar.*\nPode, desde que haja contrato.',l),'Pode, desde que haja contrato.');

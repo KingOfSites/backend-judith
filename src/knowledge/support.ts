@@ -39,7 +39,8 @@ export function fechamentoConversacional(texto: string): boolean {
 }
 
 export const normalizarFrase = (s: string) => s.replace(/[*_]/g, "").replace(/[—–]/g, "-").replace(/\s+/g, " ").trim();
-const fraseSegura = (f: string) => f.length <= 400 && !/\d/.test(f) && !/[§%]/.test(f) && !TERMO_CONCLUSIVO.test(f);
+// "deve estar pesado" / "deve ser difícil" é suposição, não dever: não conta como conclusão jurídica.
+const fraseSegura = (f: string) => f.length <= 400 && !/\d/.test(f) && !/[§%]/.test(f) && !TERMO_CONCLUSIVO.test(f.replace(/\bdeve(?:m)? (?:estar|ser)\b/giu, ""));
 
 // Frases de conversa liberadas pelo fundador na Orientação da dúvida (seção "FRASES DE CONVERSA" e o
 // fecho padrão do item "Encerre ..."): saem da verificação de suporte sem pedir prova, linha a linha.
