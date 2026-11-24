@@ -35,7 +35,7 @@ export function fechamentoConversacional(texto: string): boolean {
   const t = texto.replace(/[*_]/g, "").trim();
   if (!t || t.length > 280 || /\d/.test(t) || /[§%]/.test(t) || TERMO_JURIDICO.test(t)) return false;
   if (!/[.!?]$/.test(t)) return false;
-  return t.split(/[.!?]+\s+/).filter(Boolean).length <= 2;
+  return t.split(/[.!?]+\s+/).filter(Boolean).length <= 3;
 }
 
 export function validateSupport(text: string, chunks: Candidate[], verdict: unknown, question = ""): boolean {

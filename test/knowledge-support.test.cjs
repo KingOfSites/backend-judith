@@ -23,8 +23,8 @@ test('known scope substitutions rejected even if reviewer incorrectly approves',
  assert.equal(conversationalOnly('Oi, Luiz Henrique! Boa pergunta.'),true);
  assert.equal(conversationalOnly('Oi, Luiz! Você pode demitir.'),false);
  assert.equal(conversationalOnly('Oi, Luiz! Prazo de 15 dias.'),false);
- for(const ok of ['Se quiser, me manda os dados que eu redijo a notificação.','Qualquer dúvida sobre o caso, é só chamar!','Quer que eu monte o documento pra você?'])assert.equal(fechamentoConversacional(ok),true,ok);
- for(const nao of ['','Você tem 30 dias para responder.','Lembre que a lei exige aviso prévio.','Você pode demitir sem justa causa, é só me chamar.','Recomendo pagar a multa de 40% do FGTS.','sem pontuação final','Uma. Duas. Três frases aqui.','x'.repeat(281)+'.'])assert.equal(fechamentoConversacional(nao),false,nao);
+ for(const ok of ['Se quiser, me manda os dados que eu redijo a notificação.','Qualquer dúvida sobre o caso, é só chamar!','Quer que eu monte o documento pra você?','Ficou alguma dúvida? Posso te ajudar em mais alguma coisa? Lembrando que o que eu trago aqui são informações de caráter educativo, elas não substituem a consulta a um advogado nos casos mais complexos.'])assert.equal(fechamentoConversacional(ok),true,ok);
+ for(const nao of ['','Você tem 30 dias para responder.','Lembre que a lei exige aviso prévio.','Você pode demitir sem justa causa, é só me chamar.','Recomendo pagar a multa de 40% do FGTS.','sem pontuação final','Uma. Duas. Três. Quatro frases aqui.','x'.repeat(281)+'.'])assert.equal(fechamentoConversacional(nao),false,nao);
  for(const text of ['Você deve apagar os dados em 15 dias.','Basta a recusa de exclusão para gerar indenização presumida.','A maioria dos pequenos empresários perde.','A multa é de 90%.'])assert.equal(validateSupport(text,[chunk],vote()),false,text);
  assert.equal(validateSupport('O titular pode pedir a eliminação dos dados tratados com consentimento.',[chunk],vote()),true);
  assert.equal(validateSupport('O titular pode pedir a eliminação; a lei chama isso de direito ao esquecimento.',[chunk],vote()),false);
@@ -72,6 +72,10 @@ test('two-question and continuation pipeline, trace privacy, fail closed',async(
  await assert.rejects(run('E se a empresa se recusar a apagar?',history),e=>e.code==='SUPPORT_INSUFFICIENT');
  assert.equal(auditRows.get('interaction-3').stage,'support_rejected');
  assert.ok(!calls.at(-1).messages[0].content.includes('AFIRMAÇÃO ANTERIOR'));
+ // o que foi barrado fica no registro, com a unidade e o motivo; a 2ª tentativa pede pra manter o formato
+ const retida=auditRows.get('interaction-3').attempts;assert.equal(retida.length,2);
+ assert.equal(retida[0].rejeitadas[0].unidade,draft);assert.ok(retida[0].rejeitadas[0].reason);
+ assert.match(calls.at(-2).messages.at(-1).content,/mantendo o formato/);
  for(const q of ['E se forem dados financeiros?','Qual a chance de ganhar?','Agora quero acessar meus dados.']){
    mode='reject';draft='Consequência não sustentada pela fonte.';await assert.rejects(run(q,history),e=>e.code==='SUPPORT_INSUFFICIENT');
  }
@@ -122,4 +126,17 @@ test('orientação da dúvida editável entra depois do contrato fixo; vazia, va
  assert.ok(montarPoliticaDuvida('  ').endsWith(ORIENTACAO_DUVIDA_RESERVA));
  assert.ok(montarPoliticaDuvida('MINHA ORIENTACAO').endsWith('MINHA ORIENTACAO'));
  assert.ok(GROUNDED_GENERATION_CONTRACT.includes('clarify'));
+});
+
+test('cumprimento e fecho escritos dentro de answer saem da verificação e voltam depois; número de tentativas vai no retorno',async()=>{
+ mode='good';judgeFail=false;closing='';clarify='';
+ const core='O titular pode pedir a eliminação dos dados tratados com consentimento.';
+ const fecho='Ficou alguma dúvida? Posso te ajudar em mais alguma coisa? Lembrando que o que eu trago aqui são informações de caráter educativo, elas não substituem a consulta a um advogado nos casos mais complexos.';
+ draft='Oi! Entendo, situação chata.\n\n'+core+'\n\n'+fecho;
+ const r=await askJudith({tier:'HAIKU',funcao:'duvida',user:null,history:[],userMessage:'Cliente pode pedir para apagar os dados?',interactionId:'abertura-1'});
+ assert.equal(r.text,'Oi! Entendo, situação chata.\n\n'+core+'\n\n'+fecho);
+ assert.equal(r.tentativas,1);
+ const judged=JSON.parse(calls.at(-1).messages[0].content);assert.deepEqual(judged.units,[core]);
+ assert.equal(auditRows.get('abertura-1').stage,'support_passed');
+ draft='O titular pode pedir a eliminação dos dados tratados com consentimento.';
 });

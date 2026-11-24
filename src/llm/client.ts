@@ -48,6 +48,8 @@ export type LlmResponse = {
   };
   // Preenchido quando a resposta veio do modelo de fallback.
   fallback?: { from: string; reason: string };
+  // Nível de raciocínio usado (DeepSeek): fica no registro da resposta.
+  raciocinio?: "none" | "low" | "high" | "max";
 };
 
 export type LlmOptions = { timeout?: number; maxRetries?: number };
@@ -393,7 +395,7 @@ async function chamarDeepSeek(req: LlmRequest, options: LlmOptions): Promise<Llm
   const pedido: LlmRequest = { ...req, max_tokens: Math.max(req.max_tokens, MIN_SAIDA_DEEPSEEK) };
   const forcada = ferramentaForcada(req);
   const tool = forcada ? req.tools?.find(t => t.name === forcada) : undefined;
-  if (esforco === "none" || !tool) return chamarChatCompletions(deepseek, "DeepSeek", pedido, options, extras, true);
+  if (esforco === "none" || !tool) return { ...(await chamarChatCompletions(deepseek, "DeepSeek", pedido, options, extras, true)), raciocinio: esforco };
 
   const blocos: LlmTextBlock[] = typeof req.system === "string" ? [{ type: "text", text: req.system }] : [...(req.system ?? [])];
   const semFerramenta: LlmRequest = { ...pedido, system: [...blocos, { type: "text", text: instrucaoJson(tool) }], tools: undefined, tool_choice: undefined };
@@ -403,7 +405,7 @@ async function chamarDeepSeek(req: LlmRequest, options: LlmOptions): Promise<Llm
   try { input = JSON.parse(texto); }
   catch { throw new LlmHttpError(502, "DeepSeek devolveu JSON inválido no modo json"); }
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new LlmHttpError(502, "DeepSeek devolveu JSON que não é um objeto no modo json");
-  return { ...resposta, content: [{ type: "tool_use", id: `json_${resposta.id}`, name: tool.name, input }], stop_reason: "tool_use" };
+  return { ...resposta, content: [{ type: "tool_use", id: `json_${resposta.id}`, name: tool.name, input }], stop_reason: "tool_use", raciocinio: esforco };
 }
 
 // ---------------------------------------------------------------- Anthropic

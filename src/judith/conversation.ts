@@ -471,6 +471,8 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
           cotaMotivo,
           intencao: intencao.valor,
           intencaoOrigem: intencao.origem,
+          ...(result.tentativas ? { tentativas: result.tentativas } : {}),
+          ...(result.raciocinio ? { raciocinio: result.raciocinio } : {}),
           ...(result.fallback ? { fallback: result.fallback } : {}),
           ...(documento ? { pdf: documento.fileName, entrega: "pdf" } : {}),
           ...(entregaEmTexto ? { entrega: "texto" } : {}),
