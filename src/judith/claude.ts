@@ -5,7 +5,7 @@ import { getPromptAnalise, getPrincipalSnapshot, getPromptRedacao } from "./prom
 import { getKnowledgeContext } from "./conhecimento.js";
 import { createHash, randomUUID } from "node:crypto";
 import { writeAudit } from "../knowledge/audit.js";
-import { verifySupport, SUPPORT_POLICY_VERSION, fechamentoConversacional, perguntaEsclarecimento, frasesLiberadas, semFrasesLiberadas, linhaDeTom, normalizarFrase } from "../knowledge/support.js";
+import { verifySupport, SUPPORT_POLICY_VERSION, fechamentoConversacional, perguntaEsclarecimento, frasesLiberadas, partesDoParagrafo, paragrafoSemCortes, linhaDeTom, normalizarFrase } from "../knowledge/support.js";
 import { KnowledgeSearchError } from "../knowledge/errors.js";
 import type { Area } from "../knowledge/areas.js";
 import { GROUNDED_GENERATION_VERSION, montarPoliticaDuvida } from "../knowledge/generation.js";
@@ -210,14 +210,12 @@ export async function askJudith(input: AskInput): Promise<AskOutput> {
       const isentas = new Set<number>();
       if (originais.length > 1 && /^(?:oi|ol[aá]|opa|bom dia|boa tarde|boa noite)\b/i.test(originais[0]!.replace(/[*_]/g, "")) && fechamentoConversacional(originais[0]!)) isentas.add(0);
       for (let i = originais.length - 1; i > 0 && originais[i]!.includes("?") && fechamentoConversacional(originais[i]!); i--) isentas.add(i);
-      const verificaveis = originais.flatMap((u, indice) => {
-        if (isentas.has(indice)) return [];
-        const resto = semFrasesLiberadas(u, liberadas);
-        if (!resto) { isentas.add(indice); return []; }
-        return [{ indice, texto: resto }];
-      });
-      const unidades = verificaveis.map(v => v.texto);
-      const descartadas = new Set<number>();
+      // Cada parte verificável sabe de que parágrafo e de que linhas veio: o que for barrado é cortado ali
+      // (item de lista ou parágrafo de prosa) e o resto do parágrafo volta inteiro, com as frases liberadas.
+      const partes: { paragrafo: number; linhas: number[]; texto: string }[] = [];
+      originais.forEach((u, indice) => { if (!isentas.has(indice)) for (const p of partesDoParagrafo(u, liberadas)) partes.push({ paragrafo: indice, ...p }); });
+      const unidades = partes.map(p => p.texto);
+      const cortadas = new Set<number>();
       text = unidades.join("\n\n");
       unsupported = value.unsupported || /^SEM_SUPORTE\b/.test(text.trim()) || !text.trim();
       const entry: Record<string, unknown> = { attempt: attempt + 1, generationId: response.id, actualModel: response.model, draftHash: hash(text), latencyMs: Date.now() - started, usage, ...(response.raciocinio ? { raciocinio: response.raciocinio } : {}) };
@@ -232,19 +230,25 @@ export async function askJudith(input: AskInput): Promise<AskOutput> {
         const verification = await verifySupport(currentQuestion, [], text, context.chunks);
         const { feedback: reasons, ...receipt } = verification;
         entry.verification = receipt;
+        // Unidades aprovadas por coerência (sem prova literal) ficam marcadas no registro, com o texto, pra
+        // conferência semanal no painel. Pedido do fundador em 25/11/2026.
+        const coerentes = Array.isArray(receipt.coherentUnits) ? receipt.coherentUnits : [];
+        if (coerentes.length) { entry.coerentes = coerentes.map(i => ({ index: i, unidade: unidades[i]?.slice(0, 600) ?? "" })); audit.coerencia = coerentes.length; }
         await writeAudit(traceId, { ...audit, stage: verification.supported ? "support_passed" : "support_rejected", verification: receipt });
         if (!verification.supported) {
           // O que foi barrado fica no registro (unidade + motivo), pra dar pra ver no painel por que
           // a resposta foi retida ou saiu reformulada. Pedido do fundador em 20/11/2026.
           const motivos = (reasons ?? []) as { index: number; reason: string; detail?: string }[];
-          // Só frase de tom fora da lista foi barrada ("Abrir um MEI é bem direto:")? Ela sai da resposta e
-          // o resto, já aprovado unidade a unidade, segue sem 2ª chamada. Pedido do fundador em 24/11/2026.
-          // Precisa sobrar ao menos uma unidade aprovada: descartar tudo não é resposta.
-          const soTom = motivos.length > 0 && motivos.length < unidades.length && motivos.every(r => unidades[r.index] !== undefined && linhaDeTom(unidades[r.index]!));
-          entry.rejeitadas = motivos.map(r => ({ ...r, unidade: unidades[r.index]?.slice(0, 600) ?? "", ...(soTom ? { descartada: true } : {}) }));
-          if (soTom) {
-            for (const r of motivos) descartadas.add(verificaveis[r.index]!.indice);
-            entry.verification = { ...receipt, supported: true, aprovadaAposDescarte: motivos.length };
+          // Corta só o que foi barrado e aprova o resto, desde que sobre resposta útil: ao menos uma afirmação
+          // aprovada (literal ou por coerência), não só frase de tom. Sem isso, 2ª tentativa e, se cair de
+          // novo, retida. Pedido do fundador em 24 e 25/11/2026.
+          const barradas = new Set(motivos.map(r => r.index));
+          const util = motivos.length > 0 && unidades.some((u, i) => !barradas.has(i) && !linhaDeTom(u));
+          entry.rejeitadas = motivos.map(r => ({ ...r, unidade: unidades[r.index]?.slice(0, 600) ?? "", ...(util ? { descartada: true, corte: linhaDeTom(unidades[r.index] ?? "") ? "tom" : "afirmacao" } : {}) }));
+          if (util) {
+            for (const i of barradas) cortadas.add(i);
+            entry.verification = { ...receipt, supported: true, aprovadaAposCorte: barradas.size };
+            audit.cortes = barradas.size;
             await writeAudit(traceId, { ...audit, attempts, stage: "support_passed", verification: entry.verification });
           } else {
             await writeAudit(traceId, { ...audit, attempts, stage: "support_rejected", verification: receipt });
@@ -252,8 +256,8 @@ export async function askJudith(input: AskInput): Promise<AskOutput> {
             throw new KnowledgeSearchError("SUPPORT_INSUFFICIENT");
           }
         }
-        // Resposta final: as unidades originais (frases de conversa de volta), menos o que foi descartado.
-        text = originais.filter((_, i) => !descartadas.has(i)).join("\n\n");
+        // Resposta final: parágrafos originais (frases de conversa de volta), sem as linhas cortadas.
+        text = originais.map((u, i) => paragrafoSemCortes(u, new Set(partes.flatMap((p, k) => cortadas.has(k) && p.paragrafo === i ? p.linhas : [])))).filter(Boolean).join("\n\n");
         // O fechamento não passa pela verificação de suporte, então só entra se for puramente
         // conversacional (sem número, artigo, prazo ou regra). Fora disso, é descartado e fica no recibo.
         // Se o modelo já escreveu o mesmo fecho dentro de answer, não repete.

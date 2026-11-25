@@ -8,8 +8,8 @@ replace(path.join(base,'db/client.js'),{prisma:{knowledgeInteraction:{create:asy
 replace(path.join(base,'judith/prompts/principal.js'),{getPrincipalSnapshot:async()=>({text:'EDITORIAL UNCHANGED',version:'editorial-v1'})});
 replace(path.join(base,'regras/repository.js'),{carregarRegras:async()=>({config:{orientacaoDuvida:orientacao}})});
 replace(path.join(base,'judith/conhecimento.js'),{getKnowledgeContext:async q=>({area:'lgpd',searchText:q+' contexto mínimo',chunks:[chunk],text:source})});
-replace('@anthropic-ai/sdk',class{messages={create:async req=>{calls.push(req);if(req.tools?.[0]?.name === "support_verdict"){if(judgeFail)throw Error('private-provider-error');const n=JSON.parse(req.messages[0].content).units.length;return {id:'judge-id',model:'judge-model',content:mode==='malformed'?[]:[{type:'tool_use',name:'support_verdict',input:{units:Array.from({length:n},(_,i)=>({index:i,supported:mode==='reject'?false:mode==='reject-first'?i!==0:true,conversational:false,evidence:[{chunkId:'chunk-1',lineStart:0,lineEnd:0}]}))}}]}}return {id:'generation-id',model:'generation-model',content:[{type:'tool_use',name:'grounded_answer',input:{scopeAnalysis:'mock scope',unsupported:draft.startsWith('SEM_SUPORTE'),answer:draft,closing,clarify}}],usage:{input_tokens:1,output_tokens:1}}}}});
-const {validateSupport,verifySupport,SUPPORT_POLICY,conversationalOnly,materializeEvidence,fechamentoConversacional,perguntaEsclarecimento,frasesLiberadas,semFrasesLiberadas,linhaDeTom,motivoDaUnidade}=require('../dist/knowledge/support.js');
+replace('@anthropic-ai/sdk',class{messages={create:async req=>{calls.push(req);if(req.tools?.[0]?.name === "support_verdict"){if(judgeFail)throw Error('private-provider-error');const n=JSON.parse(req.messages[0].content).units.length;return {id:'judge-id',model:'judge-model',content:mode==='malformed'?[]:[{type:'tool_use',name:'support_verdict',input:{units:Array.from({length:n},(_,i)=>({index:i,supported:mode==='reject'||mode==='coherent'?false:mode==='reject-first'||mode==='coherent-first'?i!==0:mode==='reject-last'?i!==n-1:true,coherent:mode==='coherent'||(mode==='coherent-first'&&i===0),conversational:false,evidence:[{chunkId:'chunk-1',lineStart:0,lineEnd:0}]}))}}]}}return {id:'generation-id',model:'generation-model',content:[{type:'tool_use',name:'grounded_answer',input:{scopeAnalysis:'mock scope',unsupported:draft.startsWith('SEM_SUPORTE'),answer:draft,closing,clarify}}],usage:{input_tokens:1,output_tokens:1}}}}});
+const {validateSupport,verifySupport,SUPPORT_POLICY,conversationalOnly,materializeEvidence,fechamentoConversacional,perguntaEsclarecimento,frasesLiberadas,semFrasesLiberadas,linhaDeTom,motivoDaUnidade,conteudoDeRisco,julgarUnidade,partesDoParagrafo,paragrafoSemCortes,MOTIVO_SEM_SUPORTE}=require('../dist/knowledge/support.js');
 const {askJudith}=require('../dist/judith/claude.js');
 const vote=(quote=source)=>({units:[{index:0,supported:true,conversational:false,evidence:[{chunkId:'chunk-1',quote}]}]});
 test('known scope substitutions rejected even if reviewer incorrectly approves',()=>{
@@ -201,7 +201,7 @@ test('frases da Orientação saem da verificação linha a linha e voltam; fecho
  orientacao='';closing='';draft='O titular pode pedir a eliminação dos dados tratados com consentimento.';
 });
 
-test('só frase de tom barrada: sai da resposta e aprova sem 2ª chamada; afirmação barrada ainda vai pra 2ª tentativa',async()=>{
+test('parte barrada é cortada e o resto aprovado sem 2ª chamada; resposta sem parte útil vai pra 2ª tentativa',async()=>{
  judgeFail=false;clarify='';closing='';orientacao=ORIENTACAO_LH;mode='reject-first';calls=[];
  const core='O titular pode pedir a eliminação dos dados tratados com consentimento.';
  draft='Oi!\n\nAbrir um MEI é bem direto:\n\n'+core;
@@ -209,20 +209,99 @@ test('só frase de tom barrada: sai da resposta e aprova sem 2ª chamada; afirma
  assert.equal(r.text,'Oi!\n\n'+core);assert.equal(r.tentativas,1);
  assert.equal(calls.filter(c=>c.tools?.[0]?.name==='grounded_answer').length,1,'uma geração só');
  const audit=auditRows.get('tom-1');assert.equal(audit.stage,'support_passed');
- assert.equal(audit.attempts[0].rejeitadas[0].unidade,'Abrir um MEI é bem direto:');assert.equal(audit.attempts[0].rejeitadas[0].descartada,true);
- assert.equal(audit.attempts[0].verification.aprovadaAposDescarte,1);
+ assert.equal(audit.attempts[0].rejeitadas[0].unidade,'Abrir um MEI é bem direto:');assert.equal(audit.attempts[0].rejeitadas[0].descartada,true);assert.equal(audit.attempts[0].rejeitadas[0].corte,'tom');
+ assert.equal(audit.attempts[0].verification.aprovadaAposCorte,1);assert.equal(audit.cortes,1);
+ // afirmação barrada (sem coerência) também é cortada; o resto sai aprovado com uma geração só
  calls=[];draft='Você precisa registrar o funcionário.\n\n'+core;
- await assert.rejects(askJudith({tier:'HAIKU',funcao:'duvida',user:null,history:[],userMessage:'Como abrir?',interactionId:'tom-2'}),e=>e.code==='SUPPORT_INSUFFICIENT');
- assert.equal(calls.filter(c=>c.tools?.[0]?.name==='grounded_answer').length,2,'duas gerações');
- assert.equal(auditRows.get('tom-2').attempts.length,2);assert.ok(!auditRows.get('tom-2').attempts[0].rejeitadas[0].descartada);
- assert.match(JSON.parse(calls.at(-2).messages.at(-1).content).instruction,/não repita o mesmo conteúdo/);
+ const r2=await askJudith({tier:'HAIKU',funcao:'duvida',user:null,history:[],userMessage:'Como abrir?',interactionId:'tom-2'});
+ assert.equal(r2.text,core);assert.equal(r2.tentativas,1);
+ assert.equal(calls.filter(c=>c.tools?.[0]?.name==='grounded_answer').length,1,'uma geração só');
+ assert.equal(auditRows.get('tom-2').stage,'support_passed');assert.equal(auditRows.get('tom-2').attempts[0].rejeitadas[0].corte,'afirmacao');
+ assert.match(auditRows.get('tom-2').attempts[0].rejeitadas[0].reason,/não a considerou regra geral/);
  // resposta só de frase de tom: descartar tudo não é resposta, segue pra 2ª tentativa e cai
  calls=[];draft='Abrir um MEI é bem direto:';
  await assert.rejects(askJudith({tier:'HAIKU',funcao:'duvida',user:null,history:[],userMessage:'Como abrir?',interactionId:'tom-3'}),e=>e.code==='SUPPORT_INSUFFICIENT');
  assert.equal(calls.filter(c=>c.tools?.[0]?.name==='grounded_answer').length,2);
+ assert.equal(auditRows.get('tom-3').attempts.length,2);assert.ok(!auditRows.get('tom-3').attempts[0].rejeitadas[0].descartada);
+ assert.match(JSON.parse(calls.at(-2).messages.at(-1).content).instruction,/não repita o mesmo conteúdo/);
+ // tudo barrado numa resposta de duas afirmações: nada útil sobra, 2ª tentativa e retida
+ calls=[];mode='reject';draft='Você precisa registrar o funcionário.\n\nVocê deve pagar a multa.';
+ await assert.rejects(askJudith({tier:'HAIKU',funcao:'duvida',user:null,history:[],userMessage:'Como abrir?',interactionId:'tom-5'}),e=>e.code==='SUPPORT_INSUFFICIENT');
+ assert.equal(auditRows.get('tom-5').stage,'support_rejected');assert.equal(calls.filter(c=>c.tools?.[0]?.name==='grounded_answer').length,2);
+ mode='reject-first';
  // afirmação solta no fim, sem pergunta, é verificada (não passa como fecho)
  mode='good';draft='Oi!\n\n'+core+'\n\nPeça a eliminação dos dados tratados com consentimento.';
  await askJudith({tier:'HAIKU',funcao:'duvida',user:null,history:[],userMessage:'Como apagar?',interactionId:'tom-4'});
  assert.deepEqual(JSON.parse(calls.at(-1).messages[0].content).units,[core,'Peça a eliminação dos dados tratados com consentimento.']);
+ mode='good';orientacao='';draft='O titular pode pedir a eliminação dos dados tratados com consentimento.';
+});
+
+test('conteúdo de risco nunca passa por coerência: número, percentual, valor, lei, artigo, súmula, código',()=>{
+ for(const ok of['Agressão física é crime.','Documente tudo e procure um advogado.','A lei proíbe fazer justiça com as próprias mãos.','Chame a polícia se houver resistência.','- Guarde comprovantes e testemunhas.'])assert.equal(conteudoDeRisco(ok),null,ok);
+ for(const nao of['O prazo é de 15 dias.','Multa de 40% do FGTS.','Art. 345 do CP.','Conforme o CDC, cabe indenização.','A Lei do Inquilinato não dá esse direito.','Súmula 331 do TST.','Vale R$ 500.','A LGPD exige base legal.','Pelo Código Civil, responde objetivamente.'])assert.ok(conteudoDeRisco(nao),nao);
+ assert.equal(conteudoDeRisco('1. Documente tudo.'),null,'numeração de lista não é número');
+});
+
+test('julgar unidade: literal, coerente ou barrada; regra própria (recusa presumida, número) barra mesmo com coherent=true',()=>{
+ const literal={index:0,supported:true,coherent:false,conversational:false,evidence:[{chunkId:'chunk-1',quote:source}]};
+ assert.deepEqual(julgarUnidade('O titular pode pedir a eliminação dos dados tratados com consentimento.',[chunk],literal),{veredicto:'literal',motivo:null});
+ const coerente={index:0,supported:false,coherent:true,conversational:false,evidence:[]};
+ assert.deepEqual(julgarUnidade('Documente tudo e procure um advogado.',[chunk],coerente),{veredicto:'coerente',motivo:null});
+ const semCoerencia={...coerente,coherent:false};
+ const b=julgarUnidade('Documente tudo e procure um advogado.',[chunk],semCoerencia);assert.equal(b.veredicto,'barrada');assert.ok(b.motivo.startsWith(MOTIVO_SEM_SUPORTE));assert.match(b.motivo,/coerente/);
+ const risco=julgarUnidade('Você tem 15 dias para responder.',[chunk],coerente);assert.equal(risco.veredicto,'barrada');assert.match(risco.motivo,/Não cabe aprovação por coerência: contém número/);
+ const lei=julgarUnidade('O Código Penal proíbe isso.',[chunk],coerente);assert.equal(lei.veredicto,'barrada');assert.match(lei.motivo,/cita lei, artigo ou súmula/);
+ const presumida=julgarUnidade('Basta a recusa para gerar indenização presumida.',[chunk],{...literal,coherent:true});assert.equal(presumida.veredicto,'barrada');assert.match(presumida.motivo,/presumida/);
+ assert.equal(julgarUnidade('Qualquer coisa.',[chunk],undefined).veredicto,'barrada');
+});
+
+test('partes do parágrafo: item de lista é parte própria, título de lista e frase liberada ficam de fora; corte remonta sem o título órfão',()=>{
+ const l=frasesLiberadas(ORIENTACAO_LH);
+ assert.deepEqual(partesDoParagrafo('Próximos passos:\n1. Documente tudo.\n2. Chame a polícia.',l),[{linhas:[1],texto:'1. Documente tudo.'},{linhas:[2],texto:'2. Chame a polícia.'}]);
+ assert.deepEqual(partesDoParagrafo('O que fazer agora:\n- Documente.\n- Procure advogado.',[]),[{linhas:[1],texto:'- Documente.'},{linhas:[2],texto:'- Procure advogado.'}]);
+ assert.deepEqual(partesDoParagrafo('Você tem direito a:\n- aviso prévio.',[]),[{linhas:[0],texto:'Você tem direito a:'},{linhas:[1],texto:'- aviso prévio.'}]);
+ assert.deepEqual(partesDoParagrafo('Oi!\nFrase um.\nFrase dois.',l),[{linhas:[1,2],texto:'Frase um.\nFrase dois.'}]);
+ assert.deepEqual(partesDoParagrafo('Oi!\nVamos lá:',l),[]);
+ assert.equal(paragrafoSemCortes('Próximos passos:\n1. A.\n2. B.',new Set([1])),'Próximos passos:\n2. B.');
+ assert.equal(paragrafoSemCortes('Próximos passos:\n1. A.\n2. B.',new Set([1,2])),'');
+ assert.equal(paragrafoSemCortes('Entendo, situação chata.\nVamos lá:\nTexto barrado.',new Set([2])),'Entendo, situação chata.');
+ assert.equal(paragrafoSemCortes('Texto inteiro.',new Set()),'Texto inteiro.');
+});
+
+test('aprovação por coerência: regra geral sem número sai marcada no registro; com número ou artigo é cortada',async()=>{
+ judgeFail=false;clarify='';closing='';orientacao=ORIENTACAO_LH;mode='coherent-first';calls=[];
+ const core='O titular pode pedir a eliminação dos dados tratados com consentimento.';
+ draft='Agressão física é crime e o caminho é documentar tudo.\n\n'+core;
+ const r=await askJudith({tier:'HAIKU',funcao:'duvida',user:null,history:[],userMessage:'Posso bater no cliente?',interactionId:'coer-1'});
+ assert.equal(r.text,draft);assert.equal(r.tentativas,1);
+ const a=auditRows.get('coer-1');assert.equal(a.stage,'support_passed');assert.equal(a.coerencia,1);
+ assert.deepEqual(a.attempts[0].verification.coherentUnits,[0]);assert.equal(a.attempts[0].coerentes[0].unidade,'Agressão física é crime e o caminho é documentar tudo.');
+ assert.ok(!a.attempts[0].rejeitadas);
+ assert.match(calls.find(c=>c.tools?.[0]?.name==='support_verdict').system,/coherent=true SOMENTE/);
+ // mesma coerência pelo juiz, mas com artigo: corta a parte e aprova o resto
+ calls=[];draft='Agressão é crime, segundo o CP e a Lei Maria da Penha.\n\n'+core;
+ const r2=await askJudith({tier:'HAIKU',funcao:'duvida',user:null,history:[],userMessage:'Posso bater no cliente?',interactionId:'coer-2'});
+ assert.equal(r2.text,core);assert.equal(r2.tentativas,1);
+ const a2=auditRows.get('coer-2');assert.equal(a2.stage,'support_passed');assert.ok(!a2.coerencia);
+ assert.equal(a2.attempts[0].rejeitadas[0].corte,'afirmacao');assert.match(a2.attempts[0].rejeitadas[0].reason,/cita lei, artigo ou súmula/);
+ // só coerência com número: nada útil sobra, 2ª tentativa e retida
+ calls=[];mode='coherent';draft='Você tem 30 dias de aviso prévio.';
+ await assert.rejects(askJudith({tier:'HAIKU',funcao:'duvida',user:null,history:[],userMessage:'Quanto de aviso?',interactionId:'coer-3'}),e=>e.code==='SUPPORT_INSUFFICIENT');
+ assert.equal(auditRows.get('coer-3').stage,'support_rejected');assert.match(auditRows.get('coer-3').attempts[1].rejeitadas[0].reason,/contém número/);
+ mode='good';orientacao='';draft='O titular pode pedir a eliminação dos dados tratados com consentimento.';
+});
+
+test('item de lista barrado: só o item sai, o resto do parágrafo e as frases liberadas voltam',async()=>{
+ judgeFail=false;clarify='';closing='';orientacao=ORIENTACAO_LH;mode='reject-last';calls=[];
+ const core='O titular pode pedir a eliminação dos dados tratados com consentimento.';
+ draft='Oi!\n\n'+core+'\n\nPróximos passos:\n- Peça a eliminação dos dados.\n- Exija a multa de 40%.\n\n'+FECHO_LH;
+ const r=await askJudith({tier:'HAIKU',funcao:'duvida',user:null,history:[],userMessage:'Como apagar?',interactionId:'lista-1'});
+ assert.deepEqual(JSON.parse(calls.find(c=>c.tools?.[0]?.name==='support_verdict').messages[0].content).units,[core,'- Peça a eliminação dos dados.','- Exija a multa de 40%.']);
+ assert.equal(r.text,'Oi!\n\n'+core+'\n\nPróximos passos:\n- Peça a eliminação dos dados.\n\n'+FECHO_LH);assert.equal(r.tentativas,1);
+ const a=auditRows.get('lista-1');assert.equal(a.stage,'support_passed');assert.equal(a.attempts[0].rejeitadas[0].unidade,'- Exija a multa de 40%.');assert.equal(a.attempts[0].rejeitadas[0].corte,'afirmacao');
+ // todos os itens barrados: o título "Próximos passos:" sai junto
+ calls=[];mode='reject-last';draft='Oi!\n\n'+core+'\n\nPróximos passos:\n- Exija a multa de 40%.';
+ const r2=await askJudith({tier:'HAIKU',funcao:'duvida',user:null,history:[],userMessage:'Como apagar?',interactionId:'lista-2'});
+ assert.equal(r2.text,'Oi!\n\n'+core);
  mode='good';orientacao='';draft='O titular pode pedir a eliminação dos dados tratados com consentimento.';
 });
