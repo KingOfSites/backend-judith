@@ -122,7 +122,9 @@ async function main() {
     await webhook('Pela LGPD, um cliente pode pedir a eliminação de dados?');
     assert.equal(state.courtesy,2);assert.equal(state.usages.length,0);assert.equal(state.consumed,0);
     assert.equal(state.messages.filter(m=>m.role==='USER').length,1);
-    assert.equal(state.messages.filter(m=>m.role==='ASSISTANT').length,0);
+    // Desde 26/11/2026 o aviso de resposta retida fica registrado na conversa (meta.retida), sem cota.
+    assert.equal(state.messages.filter(m=>m.role==='ASSISTANT').length,1);
+    assert.ok(state.messages.find(m=>m.role==='ASSISTANT').meta?.retida);
     assert.equal(state.sends.length,1);assert.match(state.sends[0].text,/Nenhum crédito foi consumido/);
     await webhook('E se a empresa se recusar a apagar?');
     assert.equal(state.courtesy,2);assert.equal(state.usages.length,0);
@@ -131,7 +133,8 @@ async function main() {
   for (const [text, kind, section, model] of [
     ['Qual o prazo?', 'DUVIDA', null, 'mock-haiku'],
     ['redigir um contrato', 'REDACAO', row.secaoB, 'mock-sonnet'],
-    ['analisa este contrato', 'ANALISE', row.secaoC, 'mock-sonnet'],
+    // Análise cobra pelo documento (26/11/2026): o pedido vai com o texto colado do contrato.
+    ['analisa este contrato: ' + 'CLÁUSULA 1. O CONTRATANTE pagará ao CONTRATADO o valor ajustado na proposta. '.repeat(10), 'ANALISE', row.secaoC, 'mock-sonnet'],
   ]) {
     reset(); await webhook(text);
     assert.equal(state.calls.length, 1);
@@ -171,10 +174,13 @@ async function main() {
     reset({ knowledgeFailure: code, subscription: null, credit: { id: 'credit-test' } });
     await webhook('Tenho uma dúvida sobre meu contrato');
     assert.equal(state.calls.length, 0); assert.equal(state.consumed, 0);
-    assert.equal(state.usages.length, 0); assert.equal(state.messages.length, 1);
-    assert.equal(state.messages[0].content, 'Tenho uma dúvida sobre meu contrato');
+    assert.equal(state.usages.length, 0); assert.equal(state.messages.length, 2, 'pergunta + aviso de retida registrado');
+    assert.equal(state.messages[0].content, 'Tenho uma dúvida sobre meu contrato'); assert.ok(state.messages[1].meta?.retida);
     assert.equal(state.sends.length, 1); assert.match(state.sends[0].text, /Nenhum crédito/);
-    assert.equal(/Tente novamente/.test(state.sends[0].text), ['CLASSIFICATION_INVALID', 'KNOWLEDGE_UNAVAILABLE'].includes(code));
+    // Textos reserva de 26/11/2026: falha técnica pede pra mandar de novo; base não cobre pede mais detalhe. Nenhum fala em base de conhecimento ou orientação jurídica.
+    assert.equal(/mandar de novo em instantes/.test(state.sends[0].text), code === 'KNOWLEDGE_UNAVAILABLE');
+    assert.equal(/eu tento de novo/.test(state.sends[0].text), code !== 'KNOWLEDGE_UNAVAILABLE');
+    assert.doesNotMatch(state.sends[0].text, /base de conhecimento|orientação jurídica/);
     passed.push('Knowledge failure is explicit and preserves credit: ' + code);
   }
   reset({ used: 2, paymentFail: true }); await webhook('Qual o prazo?');
@@ -188,7 +194,8 @@ async function main() {
   passed.push('AI failure preserves one-off credit');
   for (const flag of ['aiEmpty', 'historyFail', 'race']) {
     reset({ used: 2, credit: { id: 'synthetic-credit' }, [flag]: true }); await webhook('Qual o prazo?');
-    assert.equal(state.consumed, 0); assert.equal(state.usages.length, 0); assert.equal(state.messages.length, flag === 'historyFail' ? 0 : 1);
+    // aiEmpty vira resposta retida (sem suporte), registrada na conversa; falha genérica não registra resposta.
+    assert.equal(state.consumed, 0); assert.equal(state.usages.length, 0); assert.equal(state.messages.length, flag === 'historyFail' ? 0 : flag === 'aiEmpty' ? 2 : 1);
     assert.notEqual(state.sends[0].text, 'SIMULATED RESPONSE');
     passed.push('No consumption/history on ' + flag);
   }
@@ -218,7 +225,7 @@ async function main() {
   passed.push('Courtesy is specific to the granted service');
   for (const flag of ['aiFail', 'aiEmpty', 'historyFail', 'race']) {
     reset({ used: 2, courtesy: 2, [flag]: true }); await webhook('Qual o prazo?');
-    assert.equal(state.courtesy, 2); assert.equal(state.usages.length, 0); assert.equal(state.messages.length, flag === 'historyFail' ? 0 : 1);
+    assert.equal(state.courtesy, 2); assert.equal(state.usages.length, 0); assert.equal(state.messages.length, flag === 'historyFail' ? 0 : flag === 'aiEmpty' ? 2 : 1);
     passed.push('Courtesy preserved on ' + flag);
   }
   reset({ used: 2, courtesy: 1 });
@@ -235,10 +242,10 @@ async function main() {
   reset({ knowledgeFailure: 'KNOWLEDGE_UNAVAILABLE' });
   const duplicate = { data: { key: { remoteJid: '0000000000000@s.whatsapp.net', fromMe: false, id: 'same-delivery' }, message: { conversation: 'Minha pergunta jurídica' } } };
   await webhook('', duplicate); await webhook('', duplicate);
-  assert.equal(state.messages.length, 1); assert.equal(state.messages[0].content, 'Minha pergunta jurídica');
+  assert.equal(state.messages.length, 2); assert.equal(state.messages[0].content, 'Minha pergunta jurídica');
   assert.equal(state.sends.length, 1); assert.equal(state.usages.length, 0);
   state.knowledgeFailure = null; await webhook('Minha pergunta jurídica');
-  assert.equal(state.messages.length, 3); assert.equal(state.usages.length, 1);
+  assert.equal(state.messages.length, 4); assert.equal(state.usages.length, 1);
   passed.push('Failed inbound preserved once; redelivery deduplicated; new message can retry');
   reset({ limit: 50 });
   await webhook('Dúvida respondida inicial');
@@ -246,19 +253,20 @@ async function main() {
   await webhook('Dúvida preservada após falha');
   state.knowledgeFailure = null;
   for (let i = 1; i <= 7; i++) await webhook('Dúvida respondida seguinte ' + i);
-  assert.equal(state.messages.length, 17); assert.equal(state.usages.length, 8);
+  // 9 perguntas + 8 respostas + 1 aviso de retida registrado (26/11/2026).
+  assert.equal(state.messages.length, 18); assert.equal(state.usages.length, 8);
   const saved = structuredClone(state.messages);
-  assert.equal(saved.slice(-16)[0].role, 'ASSISTANT');
+  assert.equal(saved.slice(-16)[0].role, 'USER');
   const lastEvent = { data: { key: { remoteJid: '0000000000000@s.whatsapp.net', fromMe: false, id: 'history-window-current' }, message: { conversation: 'Pergunta atual da janela' } } };
   await webhook('', lastEvent);
   const sent = state.calls.at(-1).messages;
   assert.equal(sent[0].role, 'user'); assert.equal(sent[0].content, 'Pergunta atual da janela');
   assert.equal(sent.length, 1);
   assert.equal(sent.filter(m => m.content === 'Pergunta atual da janela').length, 1);
-  assert.deepEqual(state.messages.slice(0, 17), saved);
+  assert.deepEqual(state.messages.slice(0, 18), saved);
   assert.equal(state.usages.length, 9);
   await webhook('', lastEvent);
-  assert.equal(state.messages.length, 19); assert.equal(state.usages.length, 9);
+  assert.equal(state.messages.length, 20); assert.equal(state.usages.length, 9);
   passed.push('16-message window drops orphan answer after one answered, one failed and seven answered questions');
 
   reset({ limit: 50 });
@@ -311,7 +319,7 @@ async function main() {
   state.knowledgeFailure = null; await webhook('Nova pergunta após falhas');
   assert.deepEqual(state.calls[0].messages.map(m => m.role), ['user']);
   assert.deepEqual(state.calls[0].messages.map(m => m.content), ['Nova pergunta após falhas']);
-  assert.equal(state.messages.length, 5); assert.equal(state.usages.length, 1);
+  assert.equal(state.messages.length, 8); assert.equal(state.usages.length, 1);
   passed.push('Consecutive unanswered questions preserved without fabricated assistant turns');
   for (const scenario of ['repair-success', 'generationSecondFail', 'supportSecondFail', 'supportRejected']) {
     reset({ limit: 0, subscription: null, courtesy: 2, supportRejectedOnce: true, ...(scenario === 'repair-success' ? {} : { [scenario]: true }) });
@@ -320,7 +328,7 @@ async function main() {
     assert.equal(state.calls.length, 2);
     assert.equal(state.courtesy, accepted ? 1 : 2);
     assert.equal(state.usages.length, accepted ? 1 : 0);
-    assert.equal(state.messages.length, accepted ? 2 : 1);
+    assert.equal(state.messages.length, accepted ? 2 : scenario === 'generationSecondFail' ? 1 : 2);
     assert.equal(state.verifications, scenario === 'generationSecondFail' ? 1 : 2);
     passed.push('One bounded repair, one charge only on success: ' + scenario);
   }

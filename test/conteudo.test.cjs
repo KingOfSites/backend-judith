@@ -77,7 +77,9 @@ test('respostas consultam base somente em duvida e preservam prompts/perfil', as
     await askJudith({ tier: 'HAIKU', funcao: 'duvida', user: null, history, userMessage: 'pergunta simulada' });
     assert.equal(request.messages[0].role, 'user');
     assert.ok(request.messages.every(m => !m.content.startsWith('Órfã')));
-    assert.deepEqual(request.messages.slice(0, -1), []); // History is used by retrieval, not repeated into generation.
+    // Desde 26/11/2026 o histórico que chega (já recortado por assunto em conversation.ts) entra na geração,
+    // sem as respostas órfãs do começo da janela.
+    assert.deepEqual(request.messages.slice(0, -1), history.filter(h => h.role === 'user'));
     assert.deepEqual(request.messages.at(-1), { role: 'user', content: 'pergunta simulada' });
     assert.equal(request.messages.filter(m => m.content === 'pergunta simulada').length, 1);
     assert.deepEqual(history, before);

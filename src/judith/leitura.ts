@@ -4,11 +4,17 @@
 // que a JUDITH responde (registrarUso roda na transação da resposta).
 
 import { env } from "../config/env.js";
+import mammoth from "mammoth";
+import WordExtractor from "word-extractor";
 
 export const LIMITE_PAGINAS = 20;
 export const LIMITE_CARACTERES = 60_000;
 const LIMITE_BYTES = 15 * 1024 * 1024;
-const MIMES = new Set(["application/pdf", "image/jpeg", "image/png", "image/webp"]);
+// Word: a maioria das minutas que o pequeno empresário recebe vem em .docx (pedido do fundador, 26/11/2026).
+// O texto sai direto do arquivo, sem modelo.
+export const MIME_DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+export const MIME_DOC = "application/msword";
+const MIMES = new Set(["application/pdf", "image/jpeg", "image/png", "image/webp", MIME_DOCX, MIME_DOC]);
 
 export type Leitura = { texto: string; paginas: number | null; caracteres: number; modelo: string; mimetype: string };
 export type LeituraCodigo = "TIPO_NAO_SUPORTADO" | "GRANDE_DEMAIS" | "SEM_TEXTO" | "FALHA";
@@ -19,7 +25,7 @@ export class LeituraError extends Error {
 
 // Mensagens para o cliente por motivo. A de anexo genérico (configurável no Admin) vale para FALHA.
 export const MENSAGEM_LEITURA: Record<Exclude<LeituraCodigo, "FALHA">, string> = {
-  TIPO_NAO_SUPORTADO: "Consigo ler PDF e foto (JPG ou PNG). Esse arquivo veio em outro formato. Pode mandar como PDF ou uma foto nítida do documento? 🙂",
+  TIPO_NAO_SUPORTADO: "Consigo ler PDF, Word (DOC ou DOCX) e foto (JPG ou PNG). Esse arquivo veio em outro formato. Pode mandar em um desses? 🙂",
   GRANDE_DEMAIS: `Esse documento é grande demais pra eu ler de uma vez (o limite é ${LIMITE_PAGINAS} páginas). Pode mandar só as páginas que importam, ou dividir em partes? Nada foi descontado da sua cota.`,
   SEM_TEXTO: "Recebi o arquivo, mas não consegui encontrar texto legível nele. Se for foto, tenta tirar com mais luz e o documento inteiro no quadro. Nada foi descontado da sua cota. 🙂",
 };
@@ -27,7 +33,12 @@ export const MENSAGEM_LEITURA: Record<Exclude<LeituraCodigo, "FALHA">, string> =
 export function normalizarMime(mimetype: string | undefined, fileName?: string): string {
   const base = (mimetype ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
   if (base === "image/jpg") return "image/jpeg";
-  if ((!base || base === "application/octet-stream") && fileName && /\.pdf$/i.test(fileName)) return "application/pdf";
+  if (base === "application/vnd.ms-word" || base === "application/doc" || base === "application/x-msword") return MIME_DOC;
+  if (!base || base === "application/octet-stream") {
+    if (fileName && /\.pdf$/i.test(fileName)) return "application/pdf";
+    if (fileName && /\.docx$/i.test(fileName)) return MIME_DOCX;
+    if (fileName && /\.doc$/i.test(fileName)) return MIME_DOC;
+  }
   return base;
 }
 
@@ -71,6 +82,20 @@ async function transcrever(base64: string, mimetype: string): Promise<{ texto: s
   throw new LeituraError("FALHA", ultimoErro || "leitura indisponível");
 }
 
+// Word sem modelo: .docx pelo mammoth (texto corrido, parágrafos preservados), .doc pelo word-extractor.
+export async function lerWord(buffer: Buffer, mime: string): Promise<{ texto: string; modelo: string }> {
+  try {
+    if (mime === MIME_DOCX) {
+      const r = await mammoth.extractRawText({ buffer });
+      return { texto: r.value, modelo: "mammoth" };
+    }
+    const doc = await new WordExtractor().extract(buffer);
+    return { texto: doc.getBody(), modelo: "word-extractor" };
+  } catch (error) {
+    throw new LeituraError("FALHA", `word: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 export async function lerDocumento(base64: string, mimetype: string | undefined, fileName?: string): Promise<Leitura> {
   const mime = normalizarMime(mimetype, fileName);
   if (!MIMES.has(mime)) throw new LeituraError("TIPO_NAO_SUPORTADO", `tipo ${mime || "desconhecido"}`);
@@ -79,7 +104,7 @@ export async function lerDocumento(base64: string, mimetype: string | undefined,
   const paginas = mime === "application/pdf" ? contarPaginasPdf(buffer) : null;
   if (paginas !== null && paginas > LIMITE_PAGINAS) throw new LeituraError("GRANDE_DEMAIS", `${paginas} páginas`);
 
-  const { texto, modelo } = await transcrever(base64, mime);
+  const { texto, modelo } = mime === MIME_DOCX || mime === MIME_DOC ? await lerWord(buffer, mime) : await transcrever(base64, mime);
   const limpo = texto.replace(/^```[a-z]*\n?|```$/g, "").trim();
   if (!limpo || /^SEM_TEXTO\b/.test(limpo) || limpo.length < 20) throw new LeituraError("SEM_TEXTO", "sem texto legível");
   if (limpo.length > LIMITE_CARACTERES) throw new LeituraError("GRANDE_DEMAIS", `${limpo.length} caracteres`);

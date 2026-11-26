@@ -20,17 +20,18 @@ export type EvolutionWebhookBody = {
     pushName?: string;
     message?: {
       conversation?: string;
-      extendedTextMessage?: { text: string };
+      extendedTextMessage?: { text: string; contextInfo?: ContextInfo };
       audioMessage?: {
         mimetype: string;
         seconds?: number;
         url?: string;
       };
-      imageMessage?: { caption?: string; mimetype: string; url?: string };
+      imageMessage?: { caption?: string; mimetype: string; url?: string; contextInfo?: ContextInfo };
       documentMessage?: {
         fileName?: string;
         mimetype: string;
         url?: string;
+        contextInfo?: ContextInfo;
       };
       // Reação (emoji) a uma mensagem; text vazio = reação removida.
       reactionMessage?: {
@@ -43,6 +44,20 @@ export type EvolutionWebhookBody = {
   };
 };
 
+// Mensagem citada ("responder" no WhatsApp): o id e o texto da mensagem arrastada, e quem a escreveu.
+export type ContextInfo = {
+  stanzaId?: string;
+  participant?: string;
+  quotedMessage?: {
+    conversation?: string;
+    extendedTextMessage?: { text?: string };
+    imageMessage?: { caption?: string };
+    documentMessage?: { fileName?: string; caption?: string };
+  };
+};
+
+export type Citacao = { id: string | null; texto: string; propria: boolean };
+
 export type ParsedInbound = {
   fromJid: string;
   whatsappNumber: string;
@@ -52,7 +67,18 @@ export type ParsedInbound = {
   attachmentKind?: "audio" | "image" | "document";
   isFromMe: boolean;
   messageId: string;
+  // Mensagem citada, quando o cliente respondeu a uma mensagem específica.
+  citacao?: Citacao;
 };
+
+export function parseCitacao(ctx: ContextInfo | undefined, whatsappNumber: string): Citacao | undefined {
+  const q = ctx?.quotedMessage;
+  if (!q) return undefined;
+  const texto = (q.conversation ?? q.extendedTextMessage?.text ?? q.imageMessage?.caption ?? q.documentMessage?.caption ?? q.documentMessage?.fileName ?? "").trim();
+  if (!texto) return undefined;
+  const propria = typeof ctx?.participant === "string" && ctx.participant.split("@")[0] === whatsappNumber;
+  return { id: ctx?.stanzaId ?? null, texto, propria };
+}
 
 export type ParsedReaction = { whatsappNumber: string; reactedMessageId: string; emoji: string };
 
@@ -102,6 +128,8 @@ export function parseInbound(body: EvolutionWebhookBody): ParsedInbound | null {
 
   if (!text && !hasAttachment) return null;
 
+  const citacao = parseCitacao(msg.extendedTextMessage?.contextInfo ?? msg.imageMessage?.contextInfo ?? msg.documentMessage?.contextInfo, whatsappNumber);
+
   return {
     fromJid: remoteJid,
     whatsappNumber,
@@ -111,5 +139,6 @@ export function parseInbound(body: EvolutionWebhookBody): ParsedInbound | null {
     attachmentKind,
     isFromMe: false,
     messageId: d.key.id,
+    ...(citacao ? { citacao } : {}),
   };
 }

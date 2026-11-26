@@ -11,8 +11,10 @@ import { env } from "../config/env.js";
 
 const client = new Llm();
 
-export type Intencao = "duvida" | "redacao" | "analise" | "fora_do_escopo";
-const INTENCOES: Intencao[] = ["duvida", "redacao", "analise", "fora_do_escopo"];
+// saudacao e conta (espec v2.1 §2.2): cumprimento e pergunta sobre a própria conta que escaparem dos
+// detectores fixos ainda saem sem modelo caro e sem cota.
+export type Intencao = "duvida" | "redacao" | "analise" | "fora_do_escopo" | "saudacao" | "conta";
+const INTENCOES: Intencao[] = ["duvida", "redacao", "analise", "fora_do_escopo", "saudacao", "conta"];
 
 export const PROMPT_INTENCAO_RESERVA = `Voce classifica a INTENCAO de uma mensagem enviada a JUDITH, assistente juridica e executiva para MEI, pequenas empresas e autonomos no Brasil.
 Devolva APENAS um JSON (sem texto antes ou depois, sem cercas de markdown): {"intencao": "<valor>"}
@@ -22,6 +24,8 @@ Valores validos:
 - redacao: pede que um documento ou texto seja ESCRITO pela JUDITH (contrato, notificacao, recibo, clausula, declaracao, resposta a cliente, "monta pra mim", "escreve", "redige").
 - analise: pede que um documento que a pessoa ja tem seja ANALISADO, revisado ou explicado (contrato que recebeu, clausula que colou na conversa, notificacao ou multa que chegou).
 - fora_do_escopo: NAO tem nenhuma relacao com negocio, trabalho, direito, dinheiro, documentos ou obrigacoes (receita de bolo, futebol, piada, poema, tarefa escolar). Use somente quando for claro e completo; mensagem curta ou ambigua ("e agora?", "ok", "entendi") e "duvida".
+- saudacao: cumprimento, agradecimento ou despedida SEM pedido nenhum ("fala judith, beleza?", "bom dia", "obrigado", "tchau"). Cumprimento seguido de pergunta e "duvida".
+- conta: pergunta sobre a propria conta na JUDITH, nao sobre direito: cota, saldo, uso do mes, plano, creditos ("veja se tenho cota", "quanto ainda posso usar", "qual meu plano").
 
 Nunca classifique como fora_do_escopo por o assunto parecer fora da area juridica estrita: se envolver o dia a dia do negocio da pessoa, e "duvida".`;
 

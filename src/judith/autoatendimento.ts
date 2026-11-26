@@ -16,11 +16,31 @@ const normalizar = (t: string) => t.normalize("NFD").replace(/[̀-ͯ]/g, "").toL
 const dataBr = (d: DataLocal) => `${String(d.dia).padStart(2, "0")}/${String(d.mes).padStart(2, "0")}/${d.ano}`;
 const dataCurta = (d: Date) => d.toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" });
 
-// "minha cota", "quantas dúvidas ainda tenho", "meu plano", "meu saldo"
+// "minha cota", "quantas dúvidas ainda tenho", "meu plano", "meu saldo", "quanto eu tenho de uso ainda?",
+// "qual minha quota?", "veja se tenho agora", "quanto falta". Pedido do fundador, 26/11/2026.
+const SERVICOS = "(?:uso|usos|cotas?|quotas?|saldo|creditos?|duvidas?|consultas?|analises?|redac\\w+|limite)";
+const FIM_COTA = "(?: (?:ainda|agora|disponivel|disponiveis|hoje|sobrando|esse mes|este mes|no plano|no mes|pra usar|para usar|de uso))*$";
+const PEDIDO_COTA = new RegExp("\\b(?:" + [
+  "minhas? (?:cotas?|quotas?)",
+  "(?:cotas?|quotas?) (?:disponive\\w*|restantes?|do mes|do plano|sobrando|que (?:eu )?(?:ainda )?tenho)",
+  `quant[ao]s? ${SERVICOS} (?:eu )?(?:ainda )?(?:tenho|me restam?|restam?|sobra|sobram|posso (?:fazer|usar|mandar)|falta|faltam)`,
+  `quanto (?:eu |que eu )?(?:ainda )?(?:tenho|me resta|resta|me sobra|sobra|me falta|falta)(?: de ${SERVICOS})?${FIM_COTA}`,
+  "quanto (?:eu )?(?:ainda )?posso (?:usar|perguntar|mandar|consultar)",
+  "meu saldo",
+  "saldo (?:de|das|dos|do) (?:duvidas|cotas|quotas|creditos|consultas|plano|mes)",
+  "meu plano",
+  "qual (?:e )?(?:o )?meu plano",
+  "meu (?:uso|limite|consumo)(?: (?:do mes|do plano|de duvidas|de cota|de quota|mensal))?$",
+  "(?:uso|consumo) (?:do|deste|desse|neste|nesse) mes",
+  "o que (?:eu )?(?:ainda )?tenho (?:disponivel|no plano|de cota|de quota|de saldo)",
+  `(?:ve|veja|ver|checa|checar|confere|conferir|consulta|consultar|mostra|me mostra|olha|olhar) (?:se (?:eu )?(?:ainda )?tenho(?: ${SERVICOS})?|(?:meu|minha|o meu|a minha|meus|minhas) ${SERVICOS})${FIM_COTA}`,
+  `(?:ainda )?tenho ${SERVICOS}${FIM_COTA}`,
+].join("|") + ")\\b");
+
 export function isPedidoCota(texto: string): boolean {
-  const n = normalizar(texto).replace(/[?!.]/g, "");
+  const n = normalizar(texto).replace(/[?!.,;:]/g, "").replace(/\s+/g, " ").trim();
   if (n.length > 120) return false;
-  return /\b(minha cota|minhas cotas|cotas? (disponive\w*|restantes?|do mes|do plano)|quant[ao]s? (duvidas?|analises?|redac\w+|cotas?|creditos?|consultas?) (eu )?(ainda )?(tenho|me restam?|restam?|sobra|sobram|posso (fazer|usar|mandar)|falta|faltam)|meu saldo|saldo (de|das|dos) (duvidas|cotas|creditos|consultas)|meu plano|qual (e )?(o )?meu plano|quanto (eu )?(ainda )?posso usar|(meu )?uso do mes|o que (eu )?(ainda )?tenho (disponivel|no plano))\b/.test(n);
+  return PEDIDO_COTA.test(n);
 }
 
 // "meus lembretes", "quais lembretes eu tenho", "meus prazos"
@@ -167,22 +187,34 @@ function inicioDoMes(): Date {
 const KIND_LABEL: Record<"DUVIDA" | "ANALISE" | "REDACAO", [string, string]> = { DUVIDA: ["Dúvidas", "dúvida"], ANALISE: ["Análises", "análise"], REDACAO: ["Redações", "redação"] };
 const KIND_FIELD = { DUVIDA: "duvidasMes", ANALISE: "analisesMes", REDACAO: "redacoesMes" } as const;
 
+// "4 de 4 + 2 da cortesia" em vez de "6 de 4 (restam 0)": o que passou do plano veio da cortesia ou do avulso.
+export function linhaDeUso(uso: number, limite: number | null, avulsosUsados: number, singular: string): string {
+  if (limite === null) return `${uso} (sem limite)`;
+  if (uso <= limite) return `${uso} de ${limite} (restam ${limite - uso})`;
+  const extra = uso - limite;
+  const avulso = Math.min(extra, avulsosUsados);
+  const cortesia = extra - avulso;
+  const partes = [`${limite} de ${limite}`];
+  if (cortesia) partes.push(`+ ${cortesia} da cortesia`);
+  if (avulso) partes.push(`+ ${avulso} ${avulso === 1 ? `${singular} avulsa` : `${singular}s avulsas`}`);
+  return partes.join(" ");
+}
+
 export async function resumoCota(user: User): Promise<string> {
-  const [usos, plano, sub, cortesias, avulsos] = await Promise.all([
+  const [usos, plano, sub, cortesias, avulsos, avulsosUsados] = await Promise.all([
     prisma.usageEvent.groupBy({ by: ["kind"], where: { userId: user.id, createdAt: { gte: inicioDoMes() } }, _count: { _all: true } }),
     prisma.planCatalog.findUnique({ where: { codigo: user.plano } }).then(p => p ?? (user.plano === "TRIAL" ? prisma.planCatalog.findUnique({ where: { codigo: "ESSENCIAL" } }) : null)),
     prisma.subscription.findFirst({ where: { userId: user.id }, orderBy: { createdAt: "desc" } }),
     prisma.creditoCortesia.findMany({ where: { userId: user.id, saldo: { gt: 0 } } }),
     prisma.avulsoCompra.findMany({ where: { userId: user.id, status: "APPROVED", consumidoEm: null } }),
+    prisma.avulsoCompra.findMany({ where: { userId: user.id, status: "APPROVED", consumidoEm: { gte: inicioDoMes() } } }),
   ]);
   const uso = (k: string) => usos.find(u => u.kind === k)?._count._all ?? 0;
   const nomePlano = user.plano === "TRIAL" ? "período de teste" : plano?.nome ?? user.plano;
   const linhas = [`📊 *Seu uso neste mês* (${nomePlano}):`];
   for (const k of ["DUVIDA", "ANALISE", "REDACAO"] as const) {
     const limite = plano ? plano[KIND_FIELD[k]] : null;
-    linhas.push(limite === null || limite === undefined
-      ? `• ${KIND_LABEL[k][0]}: ${uso(k)} (sem limite)`
-      : `• ${KIND_LABEL[k][0]}: ${uso(k)} de ${limite} (restam ${Math.max(0, limite - uso(k))})`);
+    linhas.push(`• ${KIND_LABEL[k][0]}: ${linhaDeUso(uso(k), limite ?? null, avulsosUsados.filter(a => a.servico === k).length, KIND_LABEL[k][1])}`);
   }
   const extras: string[] = [];
   for (const k of ["DUVIDA", "ANALISE", "REDACAO"] as const) {

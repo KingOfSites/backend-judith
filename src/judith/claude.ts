@@ -157,11 +157,12 @@ export async function askJudith(input: AskInput): Promise<AskOutput> {
     Object.assign(audit, { generationPolicy: { version: GROUNDED_GENERATION_VERSION, hash: hash(politica), orientacaoEditada: Boolean(orientacao?.trim()), frasesLiberadas: liberadas.length } });
   }
 
-  // Saved history remains intact and is used by retrieval. The generator receives
-  // only the current question and the extractive context already used for search.
+  // Na dúvida, o histórico que chega aqui já é só o do assunto atual (conversation.ts, espec v2.1 §3.2):
+  // o gerador vê as perguntas e respostas desde o início da dúvida, pra não repetir pergunta já respondida.
+  // A pergunta atual vai com o contexto extraído pela busca, como antes.
   const currentQuestion = context?.resolvedQuestion ?? (context?.searchText.includes("\nContexto informado pelo usuário:") ? context.searchText : input.userMessage);
   const messages: LlmMessage[] = [
-    ...(context ? [] : history.map(t => ({ role: t.role, content: t.content }))),
+    ...history.map(t => ({ role: t.role, content: t.content })),
     { role: "user", content: currentQuestion },
   ];
   const attempts: Record<string, unknown>[] = [];

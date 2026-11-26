@@ -10,13 +10,14 @@ import { carregarTextosOnboarding, nomeParaSaudacao, preencher, TEXTOS_RESERVA }
 import { checarCota, registrarUso, trialVencido } from "./quota.js";
 import { routeIntent } from "./router.js";
 import { classificarIntencao, MENSAGEM_FORA_DO_ESCOPO_RESERVA } from "./intencao.js";
-import { KnowledgeSearchError, knowledgeMessage } from "../knowledge/errors.js";
-import { smalltalk } from "./smalltalk.js";
+import { KnowledgeSearchError, knowledgeMessage, motivoRetida } from "../knowledge/errors.js";
+import { respostaSmalltalk, smalltalk, tipoSmalltalk } from "./smalltalk.js";
 import { createHash } from "node:crypto";
 import { AREAS, Area } from "../knowledge/areas.js";
 import { ehMesmaDuvida } from "./cota-duvida.js";
 import { Leitura, LeituraCodigo, MENSAGEM_LEITURA, montarMensagemComDocumento } from "./leitura.js";
-import { gerarPdf, nomeDoArquivo, pareceDocumentoPronto, tituloDoDocumento } from "./pdf.js";
+import { extrairDocumento, gerarPdf, nomeDoArquivo } from "./pdf.js";
+import type { Citacao } from "../evolution/types.js";
 import {
   confirmacaoPendente, confirmarCancelamento, desistirCancelamento, desistirExclusaoDados, iniciarCancelamento,
   isConfirmacao, isDesistenciaExclusao, isNegativa, isPedidoCancelamento, isPedidoExclusaoDados, limparConfirmacao, pedirExclusaoDados,
@@ -36,20 +37,35 @@ export const MENSAGEM_ENTREGA_RESERVA = TEXTOS_RESERVA.entregaDocumento;
 
 // Limite de histórico de sessão (Seção 4.5 do briefing v6): 8 turnos cheios.
 const TURN_WINDOW = 8;
-// Janela de sessão: após 30 min sem mensagem, abre nova sessão.
+// Janela de sessão: após 30 min sem mensagem, abre nova sessão. Com pendência, a sessão segue aberta
+// por mais tempo, sem cobrar de novo: dúvida em andamento por 2 h, documento (análise ou redação) em
+// andamento por 72 h. Espec v2.1 §5 do fundador; em 26/11/2026 a resposta à pergunta de esclarecimento,
+// 47 min depois, caiu em sessão nova e cobrou outra dúvida.
 const SESSION_IDLE_MIN = 30;
+export const PENDENTE_DUVIDA_MIN = 2 * 60;
+export const PENDENTE_DOCUMENTO_MIN = 72 * 60;
+
+export function sessaoAberta(s: { lastSeenAt?: Date | null; fluxo?: string | null; duvidaCobradaEm?: Date | null }, agora = Date.now()): boolean {
+  if (!s.lastSeenAt) return true;
+  const parada = (agora - new Date(s.lastSeenAt).getTime()) / 60_000;
+  if (parada <= SESSION_IDLE_MIN) return true;
+  if (s.fluxo && parada <= PENDENTE_DOCUMENTO_MIN) return true;
+  if (s.duvidaCobradaEm && parada <= PENDENTE_DUVIDA_MIN) return true;
+  return false;
+}
 
 async function getOrCreateActiveSession(userId: string) {
-  const cutoff = new Date(Date.now() - SESSION_IDLE_MIN * 60_000);
   const recent = await prisma.session.findFirst({
-    where: { userId, closed: false, lastSeenAt: { gte: cutoff } },
+    where: { userId, closed: false },
     orderBy: { lastSeenAt: "desc" },
   });
-  if (recent) return recent;
+  if (recent && sessaoAberta(recent)) return recent;
   return prisma.session.create({ data: { userId } });
 }
 
-async function loadHistory(sessionId: string): Promise<ChatTurn[]> {
+type TurnoSalvo = ChatTurn & { createdAt?: Date };
+
+async function loadHistory(sessionId: string): Promise<TurnoSalvo[]> {
   const recent = await prisma.message.findMany({
     where: { sessionId, role: { in: [MessageRole.USER, MessageRole.ASSISTANT] } },
     orderBy: { createdAt: "desc" },
@@ -57,10 +73,18 @@ async function loadHistory(sessionId: string): Promise<ChatTurn[]> {
   });
   return recent
     .reverse()
+    // Aviso de resposta retida (meta.retida) fica na conversa do painel, mas não é fala da JUDITH pro modelo.
+    .filter((m) => !(m.meta && typeof m.meta === "object" && "retida" in (m.meta as object)))
     .map((m) => ({
       role: m.role === MessageRole.USER ? ("user" as const) : ("assistant" as const),
       content: m.content,
+      createdAt: m.createdAt,
     }));
+}
+
+// Análise cobra pelo documento, não pelo pedido: arquivo lido ou texto colado com corpo de documento.
+export function temDocumentoParaAnalise(texto: string, anexoLido: boolean): boolean {
+  return anexoLido || texto.replace(/\s+/g, " ").trim().length >= 500;
 }
 
 // Área usada na pergunta anterior mais recente desta sessão (dentro da mesma janela de
@@ -91,11 +115,15 @@ export type HandleInput = {
   hasAttachment: boolean;
   anexo?: AnexoInput;
   messageId?: string;
+  // Mensagem citada ("responder" no WhatsApp): diz de qual documento ou pergunta o cliente está falando.
+  citacao?: Citacao;
 };
 
-export type DocumentoPronto = { pdf: Buffer; fileName: string; titulo: string; mensagemEntrega: string };
+// textoAntes: o que o modelo escreveu em volta do documento ("Segue o recibo", "deixei o endereço a preencher");
+// vai como mensagem antes do PDF.
+export type DocumentoPronto = { pdf: Buffer; fileName: string; titulo: string; mensagemEntrega: string; textoAntes?: string };
 
-export type Autoatendimento = "cota" | "lembretes" | "lembrete_criado" | "avulso" | "sem_plano" | "fora_do_escopo";
+export type Autoatendimento = "cota" | "lembretes" | "lembrete_criado" | "avulso" | "sem_plano" | "fora_do_escopo" | "saudacao";
 
 export type HandleOutput = {
   // Lista de mensagens pra mandar em sequência (WhatsApp-first style)
@@ -204,7 +232,7 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
     return { replies: [mensagem], userId: user.id, anexoNaoLido: true };
   }
   const anexoLido = input.anexo && "leitura" in input.anexo ? input.anexo : null;
-  const texto = anexoLido ? montarMensagemComDocumento(resultado.mensagemParaIA === "(anexo)" ? "" : resultado.mensagemParaIA, anexoLido.leitura, anexoLido.fileName) : resultado.mensagemParaIA;
+  let texto = anexoLido ? montarMensagemComDocumento(resultado.mensagemParaIA === "(anexo)" ? "" : resultado.mensagemParaIA, anexoLido.leitura, anexoLido.fileName) : resultado.mensagemParaIA;
 
   const session = await getOrCreateActiveSession(user.id);
   const history = await loadHistory(session.id);
@@ -264,9 +292,17 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
     if (isPedidoAvulso(texto)) return fixo(await respostaSemPlano(user, "duvida", "pedido_avulso"), { funcao: "autoatendimento", tipo: "avulso" }, { autoatendimento: "avulso" });
   }
 
+  // Resposta a uma mensagem citada (arrastada no WhatsApp): o trecho citado vai junto pro classificador,
+  // pro planejador e pro modelo, pra saber de qual documento ou pergunta o cliente está falando. Em 26/11
+  // o fundador respondeu à mensagem do recibo com os dados que faltavam e eles foram parar no contrato.
+  if (input.citacao?.texto.trim() && !anexoLido) {
+    const trecho = input.citacao.texto.trim().replace(/\s+/g, " ").slice(0, 400);
+    texto = `${texto}\n\n(Em resposta a esta mensagem ${input.citacao.propria ? "anterior do próprio cliente" : "da JUDITH"}: "${trecho}")`;
+  }
+
   // 4. Intenção: palavras-chave do router e, sem anexo nem fluxo aberto, o classificador editável
-  //    (Regras → Classificadores). Ele decide dúvida / redação / análise / fora do escopo; se falhar,
-  //    valem as palavras-chave.
+  //    (Regras → Classificadores). Ele decide dúvida / redação / análise / fora do escopo / saudação /
+  //    conta; se falhar, valem as palavras-chave.
   let route = routeIntent({ text: texto, hasAttachment: Boolean(anexoLido) });
   let intencao: NonNullable<HandleOutput["intencao"]> = { valor: route.funcao, origem: "palavras-chave" };
   if (!anexoLido && !fluxoAberto) {
@@ -276,6 +312,15 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
       if (lida.intencao === "fora_do_escopo") {
         const mensagem = regras.config.mensagemForaDoEscopo?.trim() || MENSAGEM_FORA_DO_ESCOPO_RESERVA;
         return fixo(mensagem, { funcao: "fora_do_escopo", intencao: "fora_do_escopo" }, { autoatendimento: "fora_do_escopo", intencao });
+      }
+      // Cumprimento ou pergunta sobre a própria conta que escapou dos detectores fixos: resposta fixa, sem cota.
+      if (lida.intencao === "conta") {
+        return fixo(await resumoCota(user), { funcao: "autoatendimento", tipo: "cota", intencao: "conta" }, { autoatendimento: "cota", intencao });
+      }
+      if (lida.intencao === "saudacao") {
+        const tipo = tipoSmalltalk(texto) ?? (/\b(obrigad|brigad|valeu|agrade)/i.test(texto) ? "agradecimento" : "saudacao");
+        const mensagem = respostaSmalltalk(tipo, { saudacao: preencher(textos.saudacaoRetorno, { nome: nomeParaSaudacao(user.nome) }) });
+        return fixo(mensagem, { funcao: "saudacao", intencao: "saudacao" }, { autoatendimento: "saudacao", intencao });
       }
       if (lida.intencao !== route.funcao) {
         route = { ...route, funcao: lida.intencao, tier: lida.intencao === "duvida" ? route.tier : ModelTier.SONNET, reason: `classificador de intenção: ${lida.intencao}` };
@@ -339,6 +384,22 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
   } else if (!cobrar && plano) {
     cotaMotivo = "turno seguinte do mesmo documento";
   }
+  // Análise cobra pelo documento, não pelo pedido: "analisa esse contrato pra mim" sem arquivo é só a
+  // abertura da coleta. Em 26/11/2026 o pedido e o documento cobraram duas análises.
+  if (route.funcao === "analise" && cobrar && !temDocumentoParaAnalise(texto, Boolean(anexoLido))) {
+    cobrar = false;
+    cotaMotivo = "pedido de análise sem documento: cobra quando o documento chegar";
+  }
+  // fluxoCobrado registra o que foi cobrado de fato: o pedido sem documento deixa o fluxo aberto e ainda
+  // não cobrado; o documento, quando chegar, cobra.
+  const proximoEstadoFluxo = plano ? { ...plano.proximoEstado, ...(plano.proximoEstado.fluxo && plano.cobrar ? { fluxoCobrado: cobrar } : {}) } : {};
+
+  // Histórico por assunto (espec v2.1 §3.2): o gerador da dúvida recebe a conversa desde o início da dúvida
+  // atual (mesmo tema) e nada de antes; dúvida nova começa limpa. Teto de 8 turnos. A busca usa o mesmo recorte.
+  const inicioAssunto = session.duvidaCobradaEm ? new Date(session.duvidaCobradaEm).getTime() - 1_000 : 0;
+  const historicoAssunto: ChatTurn[] = route.funcao === "duvida" && !cobrar && session.duvidaCobradaEm && session.duvidaTema
+    ? [{ role: "user" as const, content: session.duvidaTema }, ...history.filter(h => !h.createdAt || new Date(h.createdAt).getTime() >= inicioAssunto).map(h => ({ role: h.role, content: h.content }))].slice(-TURN_WINDOW * 2)
+    : [];
 
   const cota = cobrar ? await checarCota(user, route.funcao) : { allowed: true as const };
   if (!cota.allowed) {
@@ -408,7 +469,7 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
       // 09/11/2026 o "quero um contrato" levou as perguntas anteriores sem resposta e o modelo
       // respondeu a elas em vez de coletar os dados do contrato. Troca de fluxo (análise → redação)
       // e turnos seguintes do mesmo documento continuam com o histórico inteiro.
-      history: plano && route.funcao !== "duvida" && !session.fluxo && !plano.trocouDeFluxo ? [] : history,
+      history: route.funcao === "duvida" ? historicoAssunto : plano && !session.fluxo && !plano.trocouDeFluxo ? [] : history,
       userMessage: texto,
       interactionId: persistedIncomingId,
       previousArea,
@@ -416,9 +477,13 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
     });
   } catch (error) {
     if (!(error instanceof KnowledgeSearchError)) throw error;
-    // "Não encontrei suporte": texto editável em Regras → Classificadores (mensagemSemSuporte).
-    const mensagem = error.code === "SUPPORT_INSUFFICIENT" && regras.config.mensagemSemSuporte?.trim() ? regras.config.mensagemSemSuporte.trim() : knowledgeMessage(error.code);
-    return { replies: [mensagem], sessionId: session.id, userId: user.id, knowledgeFailure: error.code, intencao };
+    // Resposta retida: três textos editáveis em Regras → Classificadores (sem suporte, base não cobre,
+    // falha técnica). O aviso enviado fica registrado na conversa do painel, marcado como retida; não
+    // entra no histórico do modelo e não cobra.
+    const mensagem = knowledgeMessage(error.code, regras.config);
+    const motivo = motivoRetida(error.code);
+    await prisma.message.create({ data: { sessionId: session.id, role: MessageRole.ASSISTANT, content: mensagem, meta: { funcao: route.funcao, retida: motivo, codigo: error.code, cobrou: false, intencao: intencao.valor, intencaoOrigem: intencao.origem } } }).catch(() => undefined);
+    return { replies: [mensagem], sessionId: session.id, userId: user.id, knowledgeFailure: error.code, intencao, cota: { cobrou: false, motivo: `retida: ${motivo}` } };
   }
 
   if (!result.text.trim()) throw new Error("A IA retornou uma resposta vazia");
@@ -429,24 +494,35 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
   let documento: DocumentoPronto | undefined;
   let entregaEmTexto = false;
   let mensagemEntregaTexto: string | undefined;
-  if (route.funcao === "redacao" && pareceDocumentoPronto(result.text)) {
-    const mensagemEntrega = textos.entregaDocumento !== TEXTOS_RESERVA.entregaDocumento
-      ? textos.entregaDocumento
-      : regras.config.mensagemEntregaDocumento?.trim() || textos.entregaDocumento;
-    const emTexto = pediuEmTexto(texto) || history.filter(h => h.role === "user").slice(-3).some(h => pediuEmTexto(h.content));
-    if (emTexto) {
-      entregaEmTexto = true;
-    } else {
-      try {
-        const titulo = tituloDoDocumento(result.text);
-        const pdf = await gerarPdf(result.text, { titulo });
-        documento = { pdf, fileName: nomeDoArquivo(titulo), titulo, mensagemEntrega };
-      } catch (error) {
-        entregaEmTexto = true;
-        console.warn(JSON.stringify({ msg: "redacao.pdf.falhou", erro: error instanceof Error ? error.message : String(error) }));
-      }
+  let pdfDeRespostaAnterior = false;
+  if (route.funcao === "redacao") {
+    // O documento é separado do texto de conversa em volta (extrairDocumento). Se a resposta não traz
+    // documento mas o cliente pediu o PDF ("manda o PDF"), vale o último documento que a JUDITH escreveu
+    // nesta sessão. Em 24/11 o modelo respondeu "Claro! O PDF está pronto" e nada chegou.
+    let extraido = extrairDocumento(result.text);
+    if (!extraido && /\bpdf\b/i.test(texto) && !pediuEmTexto(texto)) {
+      const anterior = [...history].reverse().find(h => h.role === "assistant" && extrairDocumento(h.content));
+      if (anterior) { extraido = extrairDocumento(anterior.content); pdfDeRespostaAnterior = true; }
     }
-    if (entregaEmTexto) { documento = undefined; mensagemEntregaTexto = mensagemEntrega; }
+    if (extraido) {
+      const mensagemEntrega = textos.entregaDocumento !== TEXTOS_RESERVA.entregaDocumento
+        ? textos.entregaDocumento
+        : regras.config.mensagemEntregaDocumento?.trim() || textos.entregaDocumento;
+      const emTexto = !pdfDeRespostaAnterior && (pediuEmTexto(texto) || history.filter(h => h.role === "user").slice(-3).some(h => pediuEmTexto(h.content)));
+      if (emTexto) {
+        entregaEmTexto = true;
+      } else {
+        try {
+          const pdf = await gerarPdf(extraido.documento, { titulo: extraido.titulo });
+          const textoAntes = pdfDeRespostaAnterior ? result.text.trim() : [extraido.antes, extraido.depois].filter(Boolean).join("\n\n");
+          documento = { pdf, fileName: nomeDoArquivo(extraido.titulo), titulo: extraido.titulo, mensagemEntrega, ...(textoAntes ? { textoAntes } : {}) };
+        } catch (error) {
+          entregaEmTexto = true;
+          console.warn(JSON.stringify({ msg: "redacao.pdf.falhou", erro: error instanceof Error ? error.message : String(error) }));
+        }
+      }
+      if (entregaEmTexto) { documento = undefined; mensagemEntregaTexto = mensagemEntrega; }
+    }
   }
 
   const estadoDuvida = route.funcao === "duvida" && cobrar ? { duvidaTema: texto.slice(0, 1000), duvidaCobradaEm: new Date() } : {};
@@ -474,7 +550,7 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
           ...(result.tentativas ? { tentativas: result.tentativas } : {}),
           ...(result.raciocinio ? { raciocinio: result.raciocinio } : {}),
           ...(result.fallback ? { fallback: result.fallback } : {}),
-          ...(documento ? { pdf: documento.fileName, entrega: "pdf" } : {}),
+          ...(documento ? { pdf: documento.fileName, entrega: "pdf", ...(pdfDeRespostaAnterior ? { pdfDe: "resposta anterior" } : {}) } : {}),
           ...(entregaEmTexto ? { entrega: "texto" } : {}),
           ...(plano && plano.funcao !== "duvida"
             ? { tipo: plano.tipo, regras: plano.pacote?.usadas.map(u => `${u.papel}:${u.codigo} · ${u.titulo}`) ?? [], trocouDeFluxo: plano.trocouDeFluxo, ...(blocosBase ? { blocosBase } : {}) }
@@ -484,12 +560,12 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
     });
     await db.session.update({
       where: { id: session.id },
-      data: { lastSeenAt: new Date(), ...(plano ? plano.proximoEstado : {}), ...estadoDuvida },
+      data: { lastSeenAt: new Date(), ...proximoEstadoFluxo, ...estadoDuvida },
     });
   }, { isolationLevel: "ReadCommitted" });
 
   return {
-    replies: [...(resultado.mensagensExtras ?? []), ...(documento ? [] : [result.text]), ...(mensagemEntregaTexto ? [mensagemEntregaTexto] : [])],
+    replies: [...(resultado.mensagensExtras ?? []), ...(documento ? (documento.textoAntes ? [documento.textoAntes] : []) : [result.text]), ...(mensagemEntregaTexto ? [mensagemEntregaTexto] : [])],
     sessionId: session.id,
     userId: user.id,
     modelUsed: result.model,

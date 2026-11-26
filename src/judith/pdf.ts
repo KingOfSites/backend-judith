@@ -15,21 +15,62 @@ const LOGO = path.join(__dirname, "../../assets/judith-logo.jpg");
 const TITULO_DOCUMENTO = /(CL[ÁA]USULA|CONTRATO|NOTIFICA[ÇC][ÃA]O|DECLARA[ÇC][ÃA]O|PROCURA[ÇC][ÃA]O|EXCELENT[ÍI]SSIMO|TERMO DE|ACORDO|DISTRATO|RECIBO|REQUERIMENTO|PETI[ÇC][ÃA]O|ADVERT[ÊE]NCIA|CARTA DE|INSTRUMENTO PARTICULAR|PELO PRESENTE)/i;
 const ABERTURA_DE_CONVERSA = /^(oi|ol[áa]|opa|e a[íi]|bom dia|boa tarde|boa noite|entend[oi]|obrigad[ao]|claro|perfeito|[óo]tim[ao]|importante|sim\b|n[ãa]o\b|desculp|voc[êe] tem raz[ãa]o|pode deixar|beleza|certo|vamos l[áa]|que bom|fico feliz|poxa|calma)/i;
 
+const EMOJI = /[☀-➿\u{1F300}-\u{1FAFF}]/u;
+const limparMarcas = (linha: string) => linha.replace(/[#*_`>]/g, "").trim();
+
+// Linha de título de documento: curta, com cara de documento e em destaque (maiúsculas, negrito ou título).
+function linhaDeTitulo(bruta: string): boolean {
+  const t = limparMarcas(bruta);
+  if (t.length < 4 || t.length > 90 || /[?!]/.test(t)) return false;
+  if (!TITULO_DOCUMENTO.test(t)) return false;
+  const destaque = /^\s*(#{1,3}\s|\*\*)/.test(bruta) || t === t.toUpperCase();
+  return destaque && !/^(pelo presente|importante)/i.test(t) || /^(CL[ÁA]USULA|CONTRATO|RECIBO|NOTIFICA|DECLARA|PROCURA|TERMO DE|DISTRATO|REQUERIMENTO|PETI|ADVERT|CARTA DE|INSTRUMENTO|EXCELENT)/.test(t);
+}
+
+// Bloco de fim com cara de conversa ("Qualquer ajuste, me avisa", "Quer que eu mude algo?").
+function pareceFecho(bloco: string): boolean {
+  const t = bloco.trim();
+  if (!t || t.length > 500) return false;
+  return /\?/.test(t) || EMOJI.test(t) || ABERTURA_DE_CONVERSA.test(limparMarcas(t.split("\n")[0] ?? "")) || /\b(me avisa|me fala|qualquer (ajuste|dúvida|duvida|coisa)|se quiser|posso (ajustar|mudar|incluir)|quer que eu)\b/i.test(t);
+}
+
+export type DocumentoExtraido = { documento: string; titulo: string; antes: string; depois: string };
+
+// Separa, na resposta da redação, o documento em si do texto de conversa em volta ("Segue o recibo em
+// PDF. Aqui está o texto:" antes; "Qualquer ajuste, me avisa" depois). Em 24/11/2026 o recibo (660
+// caracteres) e o contrato ("Perfeito! Contrato pronto, Luiz. Aqui está o texto:" + 4 mil caracteres)
+// saíram só em texto, o primeiro por ser curto e o segundo por começar com frase de conversa, e o
+// modelo ainda escreveu "segue o recibo em PDF" sem PDF nenhum. O documento começa no título.
+export function extrairDocumento(texto: string): DocumentoExtraido | null {
+  const linhas = texto.replace(/\r/g, "").split("\n");
+  const inicio = linhas.findIndex(linhaDeTitulo);
+  if (inicio < 0) return null;
+  const antes = linhas.slice(0, inicio).filter(l => !/^\s*-{3,}\s*$/.test(l)).join("\n").trim();
+  let corpo = linhas.slice(inicio);
+  let depois = "";
+  // Fecho de conversa depois de um separador "---" ou como último parágrafo curto com pergunta.
+  const separador = corpo.map((l, i) => (/^\s*-{3,}\s*$/.test(l) ? i : -1)).filter(i => i > 0).pop();
+  if (separador !== undefined && pareceFecho(corpo.slice(separador + 1).join("\n"))) {
+    depois = corpo.slice(separador + 1).join("\n").trim();
+    corpo = corpo.slice(0, separador);
+  } else {
+    const paragrafos = corpo.join("\n").split(/\n\s*\n/);
+    const ultimo = paragrafos[paragrafos.length - 1] ?? "";
+    if (paragrafos.length > 1 && /\?/.test(ultimo) && ultimo.length <= 300 && !/CL[ÁA]USULA|^\s*\d+[.)]/i.test(ultimo)) {
+      depois = ultimo.trim();
+      corpo = paragrafos.slice(0, -1).join("\n\n").split("\n");
+    }
+  }
+  const documento = corpo.join("\n").replace(/^\s*-{3,}\s*$/gm, "").trim();
+  if (documento.length < 300 || EMOJI.test(documento)) return null;
+  const clausulas = (documento.match(/CL[ÁA]USULA\s+\d|^\s*(\d+[.ºª]|[IVX]+\s*[-–.])\s*(DO|DA|DAS|DOS|DE)\s+[A-ZÀ-Ú]/gim) ?? []).length;
+  // Documento curto (recibo, declaração) precisa terminar sem pergunta; com cláusulas, vale sempre.
+  if (clausulas < 2 && /\?/.test(documento.slice(-200))) return null;
+  return { documento, titulo: limparMarcas(linhas[inicio]!), antes, depois };
+}
+
 export function pareceDocumentoPronto(texto: string): boolean {
-  const t = texto.trim();
-  if (t.length < 1200) return false;
-  const limpo = (linha: string) => linha.replace(/[#*_`>]/g, "").trim();
-  const linhas = t.split("\n").map(limpo).filter(Boolean);
-  const primeira = linhas[0] ?? "";
-  // Conversa: cumprimento no começo, pergunta ou oferta no fim, emoji, vocativo ("Luiz!").
-  if (ABERTURA_DE_CONVERSA.test(primeira)) return false;
-  if (/\?/.test(t.slice(-300))) return false;
-  if (/[☀-➿\u{1F300}-\u{1FAFF}]/u.test(t)) return false;
-  if (/^[^\n]{0,40}\b[A-ZÀ-Ú][a-zà-ú]+!/.test(t)) return false;
-  // Documento: título com cara de documento nas primeiras linhas, ou cláusulas numeradas no corpo.
-  const cabecalho = linhas.slice(0, 3).join(" ");
-  const clausulas = (t.match(/CL[ÁA]USULA\s+\d|^\s*(\d+[.ºª]|[IVX]+\s*[-–.])\s*(DO|DA|DAS|DOS|DE)\s+[A-ZÀ-Ú]/gim) ?? []).length;
-  return TITULO_DOCUMENTO.test(cabecalho) || clausulas >= 2;
+  return extrairDocumento(texto) !== null;
 }
 
 export function tituloDoDocumento(texto: string): string {

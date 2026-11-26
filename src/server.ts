@@ -1,7 +1,7 @@
 import Fastify from "fastify";
 import sensible from "@fastify/sensible";
 import { env } from "./config/env.js";
-import { parseInbound, parseReaction, EvolutionWebhookBody } from "./evolution/types.js";
+import { parseInbound, parseReaction, Citacao, EvolutionWebhookBody } from "./evolution/types.js";
 import { sendDocument, sendText, sendTyping } from "./evolution/client.js";
 import { recordReaction, registerAnswer } from "./knowledge/feedback.js";
 import { downloadMediaBase64 } from "./evolution/media.js";
@@ -16,6 +16,8 @@ import { getPromptVersao } from "./judith/prompts/principal.js";
 import { registerKnowledgeRoutes } from "./routes/knowledge.js";
 import { registerKnowledgeWorker } from "./knowledge/worker.js";
 import { FilaPorNumero } from "./judith/fila.js";
+import { carregarRegras } from "./regras/repository.js";
+import { MENSAGEM_FALHA_TECNICA_RESERVA } from "./knowledge/errors.js";
 
 const app = Fastify({
   logger: {
@@ -115,6 +117,7 @@ app.post("/webhook/evolution", async (req, reply) => {
       hasAttachment: parsed.hasAttachment && !isAudio,
       anexo,
       messageId: parsed.messageId,
+      citacao: parsed.citacao,
     });
     return;
   }
@@ -135,18 +138,21 @@ app.post("/webhook/evolution", async (req, reply) => {
   }
 });
 
-type ItemFila = { pushName?: string; text: string; hasAttachment: boolean; anexo?: AnexoInput; messageId: string };
+type ItemFila = { pushName?: string; text: string; hasAttachment: boolean; anexo?: AnexoInput; messageId: string; citacao?: Citacao };
 
 // Várias mensagens do mesmo número viram uma: os textos se juntam em linhas; vale o primeiro
-// arquivo lido (o id da primeira mensagem identifica o turno, para não repetir em reentrega).
+// arquivo lido (o id da primeira mensagem identifica o turno, para não repetir em reentrega)
+// e a primeira mensagem citada.
 export function juntarLote(lote: ItemFila[]): ItemFila {
   const comAnexo = lote.find(i => i.anexo && "leitura" in i.anexo) ?? lote.find(i => i.anexo);
+  const citacao = lote.map(i => i.citacao).find(Boolean);
   return {
     pushName: lote.map(i => i.pushName).filter(Boolean).pop(),
     text: lote.map(i => i.text.trim()).filter(Boolean).join("\n"),
     hasAttachment: lote.some(i => i.hasAttachment),
     anexo: comAnexo?.anexo,
     messageId: lote[0]!.messageId,
+    ...(citacao ? { citacao } : {}),
   };
 }
 
@@ -163,6 +169,7 @@ const filaJudith = new FilaPorNumero<ItemFila>(env.JUNTAR_MENSAGENS_MS, async (w
         hasAttachment: item.hasAttachment,
         anexo: item.anexo,
         messageId: item.messageId,
+        citacao: item.citacao,
       });
       const parsed = { whatsappNumber, messageId: item.messageId };
       app.log.info(
@@ -206,10 +213,9 @@ const filaJudith = new FilaPorNumero<ItemFila>(env.JUNTAR_MENSAGENS_MS, async (w
     }
   } catch (err) {
     app.log.error({ err, instance: env.EVOLUTION_INSTANCE }, "webhook.fail");
-    await sendText(
-      whatsappNumber,
-      "Opa, deu uma travadinha aqui do meu lado. Pode mandar de novo? 🙏"
-    ).catch(() => undefined);
+    // Falha técnica: texto editável em Regras → Classificadores (mensagemFalhaTecnica). Nada foi cobrado.
+    const texto = await carregarRegras().then(r => r.config.mensagemFalhaTecnica?.trim()).catch(() => undefined);
+    await sendText(whatsappNumber, texto || MENSAGEM_FALHA_TECNICA_RESERVA).catch(() => undefined);
   }
 }, (numero, err) => app.log.error({ err, user: numero }, "judith.fila.fail"));
 

@@ -211,7 +211,8 @@ test('troca de fluxo: análise → "então escreve pra mim" vira redação, mant
   assert.match(ask.history[0].content, /analisa esse contrato/);
   assert.equal(state.chamadasTipo, 1, 'o tipo do documento é mantido, sem reclassificar');
   assert.equal(r.regras.trocouDeFluxo, true);
-  assert.deepEqual(state.usos, ['analise', 'redacao']);
+  // Desde 26/11/2026 o pedido de análise sem documento (texto curto, sem arquivo) não cobra: só a redação cobrou.
+  assert.deepEqual(state.usos, ['redacao']);
   assert.deepEqual([state.session.fluxo, state.session.fluxoTipo], ['redacao', 'locacao_comercial']);
 });
 
@@ -224,7 +225,7 @@ test('troca para redação de tipo desviado também desvia, sem cota', async () 
   const r = await enviar('escreve um contrato desse pra mim');
   assert.deepEqual(r.replies, ['MENSAGEM_FRANQUIA']);
   assert.equal(state.asks.length, 1);
-  assert.deepEqual(state.usos, ['analise']);
+  assert.deepEqual(state.usos, [], 'pedido de análise sem documento não cobra; o desvio também não');
 });
 
 test('dúvida nova no meio do fluxo não derruba o fluxo; ele expira sem retomar', async () => {

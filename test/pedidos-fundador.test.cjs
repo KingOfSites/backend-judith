@@ -56,10 +56,10 @@ replace(base + 'judith/quota.js', {
   linkAvulso: async () => 'https://pay.invalid/avulso', SERVICO_LABEL: { duvida: 'dúvida', analise: 'análise de documento', redacao: 'redação de documento' },
   trialVencido: (u) => u.plano === 'TRIAL' && Boolean(u.trialFimEm) && u.trialFimEm <= new Date(), podeCriarLembrete: async () => state.podeLembrete,
 });
-replace(base + 'judith/claude.js', { askJudith: async (input) => { state.asks.push(input); return { text: state.reply, model: 'mock', inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 }; } });
+replace(base + 'judith/claude.js', { askJudith: async (input) => { state.asks.push(input); if (state.askErro) throw state.askErro; return { text: state.reply, model: 'mock', inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 }; } });
 replace(base + 'judith/conhecimento.js', { getKnowledgeContext: async () => { throw new Error('nao usado'); } });
 replace(base + 'regras/classificador.js', { classificarTipo: async () => ({ tipo: 'outro', origem: 'classificador' }), classificarTurno: async () => 'continua' });
-replace(base + 'judith/cota-duvida.js', { ehMesmaDuvida: async () => ({ mesma: false, origem: 'classificador' }) });
+replace(base + 'judith/cota-duvida.js', { ehMesmaDuvida: async () => state.mesma ?? { mesma: false, origem: 'classificador' } });
 replace(base + 'judith/intencao.js', { classificarIntencao: async (config, texto) => { state.intencaoChamadas = (state.intencaoChamadas ?? 0) + 1; state.intencaoPrompt = config.classificadorIntencao; return state.intencao ? { intencao: state.intencao, origem: 'classificador' } : { intencao: 'duvida', origem: 'falha' }; }, MENSAGEM_FORA_DO_ESCOPO_RESERVA: 'FORA DO ESCOPO RESERVA' });
 
 const { handleInbound } = require(base + 'judith/conversation.js');
@@ -248,6 +248,210 @@ test('onboarding: depois do perfil pergunta se tem funcionário; SIM/NÃO conclu
   const c = await enviar('empresa no simples');
   assert.equal(state.user.onboarding, 'CONCLUIDO');
   assert.match(c.replies[0], /DICA/);
+});
+
+// ---- pedidos do fundador de 26/11/2026 ----
+const { KnowledgeSearchError } = require(base + 'knowledge/errors.js');
+
+test('cumprimento com variações, agradecimento e despedida: resposta fixa, sem modelo e sem cota', async () => {
+  for (const t of ['fala judith beleza?', 'Oi Ju\nbom dia', 'bom dia judith, tudo bem?', 'oiii', 'e aí, tudo certo?', 'Boa tarde! Voltei 😊']) {
+    reset();
+    const r = await enviar(t);
+    assert.match(r.replies[0], /^Oi, Maria! 👋 Que bom te ver de novo/, t);
+    assert.equal(state.asks.length, 0, t);
+    assert.equal(state.usos.length, 0, t);
+  }
+  reset();
+  const o = await enviar('obrigado judith, ajudou muito!');
+  assert.deepEqual(o.replies, ['Por nada! Estou por aqui.']);
+  reset();
+  const d = await enviar('tchau, até mais');
+  assert.match(d.replies[0], /^Até mais!/);
+  // Cumprimento seguido de pergunta segue pro modelo.
+  reset();
+  await enviar('bom dia, posso demitir na experiência?');
+  assert.equal(state.asks.length, 1);
+});
+
+test('classificador devolvendo saudacao ou conta responde sem modelo e sem cota', async () => {
+  reset({ intencao: 'saudacao' });
+  const s = await enviar('e aí minha amiga, firmeza total?');
+  assert.match(s.replies[0], /^Oi, Maria!/);
+  assert.equal(s.autoatendimento, 'saudacao');
+  assert.equal(state.asks.length, 0);
+  reset({ intencao: 'conta' });
+  const c = await enviar('me diz aí quanto ainda dá pra perguntar esse mês');
+  assert.equal(c.autoatendimento, 'cota');
+  assert.match(c.replies[0], /Seu uso neste mês/);
+  assert.equal(state.asks.length, 0);
+});
+
+test('análise cobra pelo documento, não pelo pedido', async () => {
+  reset({ intencao: 'analise', reply: 'Claro! Pode me enviar o contrato.' });
+  const pedido = await enviar('analisa esse contrato pra mim, por favor');
+  assert.equal(state.asks[0].funcao, 'analise');
+  assert.deepEqual(state.usos, [], 'pedido sem documento não cobra');
+  assert.match(pedido.cota.motivo, /sem documento/);
+
+  const leitura = { texto: 'CONTRATO DE PRESTAÇÃO DE SERVIÇOS. ' + 'Cláusula. '.repeat(20), paginas: 3, caracteres: 300, modelo: 'mock', mimetype: 'application/pdf' };
+  const doc = await enviar('', { hasAttachment: true, anexo: { leitura, fileName: 'minuta.docx' } });
+  assert.deepEqual(state.usos.map(u => u.funcao), ['analise'], 'o documento cobra uma análise');
+  assert.equal(doc.cota.cobrou, true);
+
+  reset({ intencao: 'analise' });
+  await enviar('analisa esse contrato: ' + 'O CONTRATANTE pagará mensalmente o valor ajustado. '.repeat(12));
+  assert.deepEqual(state.usos.map(u => u.funcao), ['analise'], 'texto colado com corpo de documento cobra');
+});
+
+test('resposta retida usa os três textos editáveis e fica registrada na conversa, sem cota', async () => {
+  reset({ askErro: new KnowledgeSearchError('CLASSIFICATION_INVALID'), config: [{ chave: 'mensagemBaseNaoCobre', valor: 'NAO COBRE' }] });
+  const r = await enviar('qual a capital da frança mesmo?');
+  assert.deepEqual(r.replies, ['NAO COBRE']);
+  assert.equal(r.knowledgeFailure, 'CLASSIFICATION_INVALID');
+  assert.deepEqual(state.usos, []);
+  const registro = state.messages.at(-1);
+  assert.equal(registro.role, 'ASSISTANT');
+  assert.equal(registro.content, 'NAO COBRE');
+  assert.equal(registro.meta.retida, 'base_nao_cobre');
+  assert.equal(registro.meta.cobrou, false);
+
+  reset({ askErro: new KnowledgeSearchError('SUPPORT_INSUFFICIENT'), config: [{ chave: 'mensagemSemSuporte', valor: 'SEM SUPORTE' }] });
+  assert.deepEqual((await enviar('posso cobrar multa de 50%?')).replies, ['SEM SUPORTE']);
+  assert.equal(state.messages.at(-1).meta.retida, 'sem_suporte');
+
+  reset({ askErro: new KnowledgeSearchError('KNOWLEDGE_UNAVAILABLE') });
+  const f = await enviar('posso cobrar multa?');
+  assert.match(f.replies[0], /travadinha/);
+  assert.doesNotMatch(f.replies[0], /base de conhecimento|orientação jurídica/);
+  assert.equal(state.messages.at(-1).meta.retida, 'falha_tecnica');
+
+  // O aviso retido não entra no histórico que vai pro modelo.
+  reset({ messages: [{ role: 'USER', content: 'pergunta 1' }, { role: 'ASSISTANT', content: 'NAO COBRE', meta: { retida: 'base_nao_cobre' } }], mesma: { mesma: true, origem: 'classificador' } });
+  state.session.duvidaTema = 'pergunta 1'; state.session.duvidaCobradaEm = new Date();
+  await enviar('e agora?');
+  assert.ok(state.asks[0].history.every(h => h.content !== 'NAO COBRE'));
+});
+
+const recibo = 'Segue o recibo em PDF. Aqui está o texto para conferência:\n\n---\n\n**RECIBO**\n\nRecebi de **João Silva**, CPF 000.000.000-00, a quantia de **R$ 500,00** (quinhentos reais), referente ao conserto de uma geladeira, realizado nesta data, via Pix. ' + 'Para clareza, firmo o presente recibo. '.repeat(4) + '\n\nCuritiba, 24 de novembro de 2026.\n\n**Luiz Henrique**\nCNPJ 00.000.000/0001-00\n\n---\n\nQualquer ajuste, me avisa! 😊';
+const contratoComConversa = 'Perfeito! Contrato pronto, Luiz. Aqui está o texto:\n\n---\n\n**CONTRATO DE PRESTAÇÃO DE SERVIÇO DE PINTURA RESIDENCIAL**\n\n**CONTRATANTE:** Luiz Henrique\n\n' + Array.from({ length: 8 }, (_, i) => `**CLÁUSULA ${i + 1} – DO OBJETO**\nO presente contrato tem por objeto a pintura residencial descrita, com material e mão de obra do CONTRATADO.`).join('\n\n') + '\n\nCuritiba, 24 de novembro de 2026.';
+
+test('PDF: recibo curto e contrato com frase de conversa antes viram PDF; o texto em volta vai como mensagem', async () => {
+  reset({ reply: recibo, intencao: 'redacao' });
+  const r = await enviar('faz um recibo: recebi de João Silva R$ 500 pelo conserto de uma geladeira, hoje');
+  assert.ok(r.documento, 'recibo vira PDF');
+  assert.equal(r.documento.titulo, 'RECIBO');
+  assert.equal(r.documento.fileName, 'recibo-judith.pdf');
+  assert.deepEqual(r.replies, ['Segue o recibo em PDF. Aqui está o texto para conferência:\n\nQualquer ajuste, me avisa! 😊']);
+  assert.equal(state.messages.at(-1).meta.entrega, 'pdf');
+
+  reset({ reply: contratoComConversa, intencao: 'redacao' });
+  const c = await enviar('agora o contrato de pintura');
+  assert.ok(c.documento, 'contrato com "Perfeito! Contrato pronto" antes vira PDF');
+  assert.match(c.documento.titulo, /^CONTRATO DE PRESTAÇÃO DE SERVIÇO/);
+  assert.deepEqual(c.replies, ['Perfeito! Contrato pronto, Luiz. Aqui está o texto:']);
+});
+
+test('"manda o PDF": a resposta sem documento reaproveita o último documento escrito na sessão', async () => {
+  reset({ reply: 'Claro! O PDF está pronto. Deixei o endereço do Carlos como [A PREENCHER].', intencao: 'redacao', messages: [{ role: 'USER', content: 'faz um recibo' }, { role: 'ASSISTANT', content: recibo }] });
+  const r = await enviar('manda o PDF também');
+  assert.ok(r.documento, 'PDF do recibo anterior');
+  assert.equal(r.documento.titulo, 'RECIBO');
+  assert.deepEqual(r.replies, ['Claro! O PDF está pronto. Deixei o endereço do Carlos como [A PREENCHER].']);
+  assert.equal(state.messages.at(-1).meta.pdfDe, 'resposta anterior');
+
+  // Sem pedido de PDF, resposta sem documento segue em texto.
+  reset({ reply: 'Qual o valor do serviço?', intencao: 'redacao', messages: [{ role: 'USER', content: 'faz um recibo' }, { role: 'ASSISTANT', content: recibo }] });
+  const q = await enviar('e o contrato?');
+  assert.equal(q.documento, undefined);
+});
+
+test('mensagem citada vai junto pro modelo', async () => {
+  reset();
+  await enviar('os dados são cpf 159.000.000-00 e cidade curitiba', { citacao: { id: 'x', texto: 'Pra eu montar o recibo certinho, me confirma seu CPF e a cidade', propria: false } });
+  assert.match(state.asks[0].userMessage, /\(Em resposta a esta mensagem da JUDITH: "Pra eu montar o recibo certinho/);
+  assert.match(state.messages[0].content, /Em resposta a esta mensagem da JUDITH/);
+});
+
+test('histórico por assunto: continuação da dúvida leva a conversa desde o início dela; dúvida nova vai limpa', async () => {
+  const agora = Date.now();
+  const sessao = () => ({ id: 's1', fluxo: null, fluxoTipo: null, fluxoOcioso: 0, fluxoCobrado: false, duvidaTema: 'meu cliente quer devolver um produto que comprou', duvidaCobradaEm: new Date(agora - 60_000) });
+  const mensagens = () => [
+    { role: 'USER', content: 'posso demitir na experiência?', createdAt: new Date(agora - 300_000) },
+    { role: 'ASSISTANT', content: 'Pode, sem aviso prévio.', createdAt: new Date(agora - 290_000) },
+    { role: 'USER', content: 'meu cliente quer devolver um produto que comprou', createdAt: new Date(agora - 120_000) },
+    { role: 'ASSISTANT', content: 'A compra foi na sua loja física ou pela internet?', createdAt: new Date(agora - 50_000) },
+  ];
+  reset({ mesma: { mesma: true, origem: 'classificador' }, session: sessao(), messages: mensagens() });
+  const r = await enviar('foi pela internet, faz 5 dias');
+  assert.deepEqual(state.asks[0].history, [
+    { role: 'user', content: 'meu cliente quer devolver um produto que comprou' },
+    { role: 'assistant', content: 'A compra foi na sua loja física ou pela internet?' },
+  ], 'só o assunto atual, sem a dúvida da demissão');
+  assert.deepEqual(state.usos, [], 'continuação não cobra');
+  assert.equal(r.cota.cobrou, false);
+
+  reset({ mesma: { mesma: false, origem: 'classificador' }, session: sessao(), messages: mensagens() });
+  await enviar('recebi uma notificação da prefeitura, o que faço?');
+  assert.deepEqual(state.asks[0].history, [], 'dúvida nova começa sem histórico');
+  assert.deepEqual(state.usos.map(u => u.funcao), ['duvida']);
+});
+
+const { sessaoAberta, temDocumentoParaAnalise } = require(base + 'judith/conversation.js');
+test('sessão: pendência mantém a sessão aberta por 2 h (dúvida) e 72 h (documento)', () => {
+  const min = (n) => new Date(Date.now() - n * 60_000);
+  assert.equal(sessaoAberta({ lastSeenAt: min(10), fluxo: null, duvidaCobradaEm: null }), true);
+  assert.equal(sessaoAberta({ lastSeenAt: min(47), fluxo: null, duvidaCobradaEm: null }), false, 'sem pendência, 30 min');
+  assert.equal(sessaoAberta({ lastSeenAt: min(47), fluxo: null, duvidaCobradaEm: min(48) }), true, 'dúvida em aberto: 2 h');
+  assert.equal(sessaoAberta({ lastSeenAt: min(130), fluxo: null, duvidaCobradaEm: min(131) }), false);
+  assert.equal(sessaoAberta({ lastSeenAt: min(48 * 60), fluxo: 'redacao', duvidaCobradaEm: null }), true, 'documento em aberto: 72 h');
+  assert.equal(sessaoAberta({ lastSeenAt: min(80 * 60), fluxo: 'analise', duvidaCobradaEm: null }), false);
+  assert.equal(temDocumentoParaAnalise('analisa esse contrato pra mim', false), false);
+  assert.equal(temDocumentoParaAnalise('x', true), true);
+});
+
+const { tipoSmalltalk } = require(base + 'judith/smalltalk.js');
+const { linhaDeUso } = require(base + 'judith/autoatendimento.js');
+const { extrairDocumento } = require(base + 'judith/pdf.js');
+const { parseInbound } = require(base + 'evolution/types.js');
+const { normalizarMime } = require(base + 'judith/leitura.js');
+test('detectores de 26/11: cumprimento, saldo, documento na resposta, Word e citação', () => {
+  for (const t of ['fala judith beleza?', 'Oi Ju, bom dia', 'oi', 'bom dia', 'boa noite judith!', 'e aí, tudo bem?', 'opa, tudo certo por aí?', 'oiiii 👋'])
+    assert.equal(tipoSmalltalk(t), 'saudacao', t);
+  for (const t of ['obrigado', 'valeu ju!', 'muito obrigada pela ajuda', 'brigadão, ajudou demais', 'obg'])
+    assert.equal(tipoSmalltalk(t), 'agradecimento', t);
+  for (const t of ['tchau', 'até mais judith', 'falou, até amanhã'])
+    assert.equal(tipoSmalltalk(t), 'despedida', t);
+  for (const t of ['bom dia, posso demitir?', 'oi, quero um contrato', 'obrigado, e o aviso prévio?', 'beleza, e agora?', 'fala do aviso prévio', 'tudo bem demitir gestante?'])
+    assert.equal(tipoSmalltalk(t), null, t);
+
+  for (const t of ['quanto em tenho de uso ainda? qual minha quota?', 'qual minha quota?', 'quanto tenho?', 'quanto falta?', 'veja se tenho agora', 'ver minha cota', 'me mostra meu saldo', 'ainda tenho cota?', 'tenho crédito ainda?', 'meu uso do mês', 'quanto ainda posso usar?', 'quantas quotas eu tenho'])
+    assert.equal(isPedidoCota(t), true, t);
+  for (const t of ['quanto tenho que pagar de multa?', 'quanto eu tenho de prazo pra responder?', 'meu limite de crédito no banco estourou, e agora?', 'tenho direito a férias?', 'quanto falta pra prescrever a dívida?', 'veja se tenho razão nesse caso'])
+    assert.equal(isPedidoCota(t), false, t);
+
+  assert.equal(linhaDeUso(6, 4, 0, 'redação'), '4 de 4 + 2 da cortesia');
+  assert.equal(linhaDeUso(6, 4, 1, 'redação'), '4 de 4 + 1 da cortesia + 1 redação avulsa');
+  assert.equal(linhaDeUso(2, 4, 0, 'redação'), '2 de 4 (restam 2)');
+  assert.equal(linhaDeUso(7, null, 0, 'dúvida'), '7 (sem limite)');
+
+  const d = extrairDocumento(recibo);
+  assert.equal(d.titulo, 'RECIBO');
+  assert.match(d.documento, /^\*\*RECIBO\*\*/);
+  assert.doesNotMatch(d.documento, /Qualquer ajuste|Segue o recibo/);
+  assert.equal(d.antes, 'Segue o recibo em PDF. Aqui está o texto para conferência:');
+  assert.equal(d.depois, 'Qualquer ajuste, me avisa! 😊');
+  assert.equal(extrairDocumento('Oi! Pra eu montar o recibo certinho, me confirma rapidinho: seu CPF e o do João?'), null);
+  assert.equal(extrairDocumento('Entendo. ' + 'O contrato de experiência pode durar até 90 dias e a rescisão nele é mais barata. '.repeat(10) + ' Quer que eu explique as verbas?'), null, 'explicação longa não é documento');
+
+  assert.equal(normalizarMime('application/octet-stream', 'minuta.docx'), 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+  assert.equal(normalizarMime('application/vnd.ms-word', 'minuta.doc'), 'application/msword');
+  assert.equal(normalizarMime(undefined, 'minuta.doc'), 'application/msword');
+
+  const parsed = parseInbound({ event: 'messages.upsert', instance: 'judith', data: { key: { remoteJid: '5541000000000@s.whatsapp.net', fromMe: false, id: 'm1' }, message: { extendedTextMessage: { text: 'os dados são: cpf 1', contextInfo: { stanzaId: 'q1', participant: '5541999999999@s.whatsapp.net', quotedMessage: { conversation: 'me confirma seu CPF' } } } } } });
+  assert.deepEqual(parsed.citacao, { id: 'q1', texto: 'me confirma seu CPF', propria: false });
+  const propria = parseInbound({ event: 'messages.upsert', instance: 'judith', data: { key: { remoteJid: '5541000000000@s.whatsapp.net', fromMe: false, id: 'm2' }, message: { extendedTextMessage: { text: 'isso', contextInfo: { participant: '5541000000000@s.whatsapp.net', quotedMessage: { conversation: 'faz um recibo' } } } } } });
+  assert.equal(propria.citacao.propria, true);
+  assert.equal(parseInbound({ event: 'messages.upsert', instance: 'judith', data: { key: { remoteJid: '5541000000000@s.whatsapp.net', fromMe: false, id: 'm3' }, message: { conversation: 'oi' } } }).citacao, undefined);
 });
 
 // ---- módulos puros ----
