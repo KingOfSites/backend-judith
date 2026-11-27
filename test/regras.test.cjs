@@ -240,6 +240,22 @@ test('dúvida nova no meio do fluxo não derruba o fluxo; ele expira sem retomar
   assert.equal(state.session.fluxo, null);
 });
 
+test('fluxo aberto, última resposta foi dúvida: "continua" continua a dúvida, não o documento', async () => {
+  // 27/11/2026: com análise de locação aberta, "nem se ele partir pra cima de mim?" foi respondido pelo
+  // modelo de análise com regras de locação, porque o classificador de turno disse "continua".
+  reset({ classificaTipo: ['locacao_comercial'], classificaTurno: ['nova_duvida', 'continua'] });
+  limparCacheRegras();
+  await enviar('analisa esse contrato de aluguel pra mim: CLÁUSULA 1 - prazo de 60 meses. CLÁUSULA 2 - renúncia à renovação. CLÁUSULA 3 - foro de Manaus.');
+  assert.equal(state.asks[0].funcao, 'analise');
+  await enviar('tô com muita raiva, posso bater num cliente?');
+  assert.equal(state.asks[1].funcao, 'duvida');
+  state.messages.at(-1).meta = { ...(state.messages.at(-1).meta ?? {}), funcao: 'duvida' };
+  const r = await enviar('nem se ele partir pra cima de mim?');
+  assert.equal(state.asks[2].funcao, 'duvida', 'continua a dúvida');
+  assert.equal(state.asks[2].regras, undefined, 'sem regras de análise');
+  assert.equal(r.cota.cobrou, false, 'continuação da dúvida (classificador de tema mockado como indisponível) não cobra');
+});
+
 test('pausa longa com fluxo aberto: pergunta vira dúvida nova; resposta de coleta segue no documento sem cobrar de novo', async () => {
   const { PAUSA_LONGA_MIN } = require(base + 'regras/fluxo.js');
   reset({ classificaTipo: ['locacao_comercial'], classificaTurno: ['continua', 'continua', 'continua'] });

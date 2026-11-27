@@ -58,8 +58,13 @@ export async function planejarTurno(input: {
   // Minutos desde a última mensagem da sessão e leitura da intenção (só usada após pausa longa).
   pausaMin?: number;
   lerIntencao?: () => Promise<string | null>;
+  // Função da última resposta da JUDITH nesta sessão (meta.funcao). Com fluxo aberto, uma pergunta ("?") logo
+  // depois de uma dúvida é continuação da dúvida, não do documento: em 27/11/2026 "nem se ele partir pra cima
+  // de mim?" foi respondido pelo modelo de análise com regras de locação. Resposta de coleta sem "?" ("o nome
+  // é João") continua no documento.
+  ultimaFuncao?: string | null;
 }): Promise<PlanoTurno> {
-  const { snapshot, estado, funcaoRoteada, texto, anteriores, pausaMin = 0, lerIntencao } = input;
+  const { snapshot, estado, funcaoRoteada, texto, anteriores, pausaMin = 0, lerIntencao, ultimaFuncao } = input;
   const aberto = fluxoValido(estado.fluxo);
 
   let funcao: "duvida" | FuncaoDocumento;
@@ -72,7 +77,10 @@ export async function planejarTurno(input: {
   } else if (aberto) {
     let turno = await classificarTurno(snapshot, aberto, texto, anteriores);
     motivo = `fluxo de ${aberto} aberto; turno classificado como ${turno}`;
-    if (turno === "continua" && pausaMin >= PAUSA_LONGA_MIN && lerIntencao && (await lerIntencao()) === "duvida") {
+    if (turno === "continua" && ultimaFuncao === "duvida" && /\?/.test(texto)) {
+      turno = "nova_duvida";
+      motivo += "; pergunta logo depois de uma dúvida: continua a dúvida, não o documento";
+    } else if (turno === "continua" && pausaMin >= PAUSA_LONGA_MIN && lerIntencao && (await lerIntencao()) === "duvida") {
       turno = "nova_duvida";
       motivo += `; após ${Math.floor(pausaMin)} min parado a intenção é dúvida, vira dúvida nova`;
     }

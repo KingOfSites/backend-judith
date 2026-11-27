@@ -11,6 +11,7 @@ import type { Area } from "../knowledge/areas.js";
 import { GROUNDED_GENERATION_VERSION, montarPoliticaDuvida } from "../knowledge/generation.js";
 import { carregarRegras } from "../regras/repository.js";
 import { blocoDizerODireito, buscarDizerODireito, dizerODireitoHabilitado } from "../knowledge/dizerodireito.js";
+import { CitacaoRemovida, removerCitacoesSemFonte } from "../knowledge/citacoes.js";
 
 // Base própria cobrindo pouco (menos blocos que isto): a busca no Dizer o Direito entra como apoio.
 const MIN_BLOCOS_SEM_APOIO = 3;
@@ -53,6 +54,8 @@ export type AskOutput = {
   // Quantas gerações foram feitas (2 = a primeira foi retida pela verificação) e com que raciocínio.
   tentativas?: number;
   raciocinio?: string;
+  // Análise e redação: citações (súmula, artigo, lei) sem fonte no material carregado, retiradas do texto.
+  citacoesRemovidas?: CitacaoRemovida[];
 };
 
 function modelIdFor(tier: ModelTier): string {
@@ -228,7 +231,8 @@ export async function askJudith(input: AskInput): Promise<AskOutput> {
         throw new KnowledgeSearchError("SUPPORT_INSUFFICIENT");
       }
       try {
-        const verification = await verifySupport(currentQuestion, [], text, context.chunks);
+        // As mensagens do cliente no assunto vão junto: número que ele contou não precisa de prova na base.
+        const verification = await verifySupport(currentQuestion, history.filter(t => t.role === "user").map(t => t.content), text, context.chunks);
         const { feedback: reasons, ...receipt } = verification;
         entry.verification = receipt;
         // Unidades aprovadas por coerência (sem prova literal) ficam marcadas no registro, com o texto, pra
@@ -273,7 +277,15 @@ export async function askJudith(input: AskInput): Promise<AskOutput> {
         throw error;
       }
     }
-    return { text, model: response.model || model, ...totals, ...(context ? { tentativas: attempts.length } : {}), ...(response.raciocinio ? { raciocinio: response.raciocinio } : {}), ...(response.fallback ? { fallback: response.fallback } : {}) };
+    // Análise e redação não passam pela verificação de suporte. Citação (súmula, artigo, lei, decreto) que não
+    // está no material recebido (prompts, regras, fichas, documento, mensagens do cliente) sai do texto, só ela.
+    let citacoesRemovidas: CitacaoRemovida[] | undefined;
+    if (!context) {
+      const material = [...system.map(b => b.text), ...history.filter(t => t.role === "user").map(t => t.content), input.userMessage].join("\n");
+      const conferido = removerCitacoesSemFonte(text, material);
+      if (conferido.removidas.length) { text = conferido.texto; citacoesRemovidas = conferido.removidas; }
+    }
+    return { text, model: response.model || model, ...totals, ...(context ? { tentativas: attempts.length } : {}), ...(response.raciocinio ? { raciocinio: response.raciocinio } : {}), ...(response.fallback ? { fallback: response.fallback } : {}), ...(citacoesRemovidas ? { citacoesRemovidas } : {}) };
   }
   throw new KnowledgeSearchError("SUPPORT_INSUFFICIENT");
 }

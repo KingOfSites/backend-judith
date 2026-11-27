@@ -63,7 +63,7 @@ async function getOrCreateActiveSession(userId: string) {
   return prisma.session.create({ data: { userId } });
 }
 
-type TurnoSalvo = ChatTurn & { createdAt?: Date };
+type TurnoSalvo = ChatTurn & { createdAt?: Date; funcao?: string; clarify?: boolean };
 
 async function loadHistory(sessionId: string): Promise<TurnoSalvo[]> {
   const recent = await prisma.message.findMany({
@@ -75,16 +75,23 @@ async function loadHistory(sessionId: string): Promise<TurnoSalvo[]> {
     .reverse()
     // Aviso de resposta retida (meta.retida) fica na conversa do painel, mas não é fala da JUDITH pro modelo.
     .filter((m) => !(m.meta && typeof m.meta === "object" && "retida" in (m.meta as object)))
-    .map((m) => ({
-      role: m.role === MessageRole.USER ? ("user" as const) : ("assistant" as const),
-      content: m.content,
-      createdAt: m.createdAt,
-    }));
+    .map((m) => {
+      const meta = m.meta && typeof m.meta === "object" ? (m.meta as { funcao?: unknown; clarify?: unknown }) : {};
+      return {
+        role: m.role === MessageRole.USER ? ("user" as const) : ("assistant" as const),
+        content: m.content,
+        createdAt: m.createdAt,
+        ...(typeof meta.funcao === "string" ? { funcao: meta.funcao } : {}),
+        ...(meta.clarify === true ? { clarify: true } : {}),
+      };
+    });
 }
 
-// Análise cobra pelo documento, não pelo pedido: arquivo lido ou texto colado com corpo de documento.
+// Análise cobra pelo documento, não pelo pedido: arquivo lido ou texto colado com corpo de documento
+// (cláusulas coladas contam como documento).
 export function temDocumentoParaAnalise(texto: string, anexoLido: boolean): boolean {
-  return anexoLido || texto.replace(/\s+/g, " ").trim().length >= 500;
+  const t = texto.replace(/\s+/g, " ").trim();
+  return anexoLido || t.length >= 300 || (t.match(/\bcl[áa]usulas?\b|\bart(?:igo)?s?\.?\s*\d/giu) ?? []).length >= 2;
 }
 
 // Área usada na pergunta anterior mais recente desta sessão (dentro da mesma janela de
@@ -258,7 +265,8 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
   // Onboarding deixou seguir — checa assinatura/cota antes de chamar IA.
   // Com documento em andamento, um "ok" é resposta da coleta, não conversa fiada.
   // A saudação de quem volta é editável em Onboarding (saudacaoRetorno).
-  const commonReply = !fluxoAberto && !anexoLido ? smalltalk(texto, { saudacao: preencher(textos.saudacaoRetorno, { nome: nomeParaSaudacao(user.nome) }) }) : null;
+  // Com documento em andamento só o cumprimento forte ("oi", "fala judith, bom dia") sai do fluxo.
+  const commonReply = !anexoLido ? smalltalk(texto, { saudacao: preencher(textos.saudacaoRetorno, { nome: nomeParaSaudacao(user.nome) }), fluxoAberto }) : null;
   if (commonReply) return { replies: [commonReply], userId: user.id };
 
   // ".", "?", emoji, "ok": não há pedido. Nada de modelo, nada de cota, nenhuma resposta. Antes,
@@ -337,6 +345,7 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
       texto,
       anteriores: history,
       pausaMin,
+      ultimaFuncao: [...history].reverse().find(h => h.role === "assistant")?.funcao ?? null,
       lerIntencao: async () => {
         const lida = await classificarIntencao(regras.config, texto, history);
         if (lida.origem !== "classificador") return null;
@@ -374,10 +383,17 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
   let cobrar = plano ? plano.cobrar : true;
   let cotaMotivo = route.funcao === "duvida" ? "primeira dúvida da sessão" : "primeiro turno do documento";
   if (route.funcao === "duvida" && session.duvidaCobradaEm && session.duvidaTema) {
-    const decisao = await ehMesmaDuvida(regras.config, session.duvidaTema, texto, history);
+    // Pergunta em aberto (espec v2.1 §5): a última resposta da JUDITH terminou com uma pergunta ao cliente.
+    // Resposta curta à pergunta de esclarecimento é continuação, sem consultar o classificador; nos demais
+    // casos o classificador recebe a pergunta em aberto como dado.
+    const ultima = [...history].reverse().find(h => h.role === "assistant");
+    const pendente = ultima && (ultima.clarify || /\?\s*$/.test(ultima.content.trim())) ? ultima.content : null;
+    const decisao = pendente && ultima?.clarify && texto.trim().length <= 200 && !/\?/.test(texto)
+      ? { mesma: true, origem: "pendente" as const }
+      : await ehMesmaDuvida(regras.config, session.duvidaTema, texto, history, pendente);
     if (decisao.mesma) {
       cobrar = false;
-      cotaMotivo = decisao.origem === "falha" ? "classificador de tema indisponível: não cobra" : "continuação da mesma dúvida";
+      cotaMotivo = decisao.origem === "falha" ? "classificador de tema indisponível: não cobra" : decisao.origem === "pendente" ? "resposta à pergunta em aberto" : "continuação da mesma dúvida";
     } else {
       cotaMotivo = "dúvida nova (tema diferente)";
     }
@@ -513,7 +529,7 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
         entregaEmTexto = true;
       } else {
         try {
-          const pdf = await gerarPdf(extraido.documento, { titulo: extraido.titulo });
+          const pdf = await gerarPdf(extraido.documento, { titulo: extraido.titulo, rodape: textos.rodapePdf });
           const textoAntes = pdfDeRespostaAnterior ? result.text.trim() : [extraido.antes, extraido.depois].filter(Boolean).join("\n\n");
           documento = { pdf, fileName: nomeDoArquivo(extraido.titulo), titulo: extraido.titulo, mensagemEntrega, ...(textoAntes ? { textoAntes } : {}) };
         } catch (error) {
@@ -550,6 +566,8 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
           ...(result.tentativas ? { tentativas: result.tentativas } : {}),
           ...(result.raciocinio ? { raciocinio: result.raciocinio } : {}),
           ...(result.fallback ? { fallback: result.fallback } : {}),
+          ...(result.clarify ? { clarify: true } : {}),
+          ...(result.citacoesRemovidas?.length ? { citacoesRemovidas: result.citacoesRemovidas.map(c => c.citacao) } : {}),
           ...(documento ? { pdf: documento.fileName, entrega: "pdf", ...(pdfDeRespostaAnterior ? { pdfDe: "resposta anterior" } : {}) } : {}),
           ...(entregaEmTexto ? { entrega: "texto" } : {}),
           ...(plano && plano.funcao !== "duvida"

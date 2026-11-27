@@ -41,12 +41,16 @@ function extrairMesma(texto: string): boolean | null {
   }
 }
 
-export type DecisaoCota = { mesma: boolean; origem: "classificador" | "falha" };
+// origem "pendente": resposta curta à pergunta de esclarecimento da JUDITH, decidida sem o classificador.
+export type DecisaoCota = { mesma: boolean; origem: "classificador" | "falha" | "pendente" };
 
-export async function ehMesmaDuvida(config: Record<string, string>, tema: string, texto: string, anteriores: TurnoAnterior[]): Promise<DecisaoCota> {
+// pendente: a JUDITH terminou a última resposta com uma pergunta ao cliente (espec v2.1 §5, "pergunta em
+// aberto"); o classificador recebe isso como dado e decide se a mensagem nova é a resposta a ela.
+export async function ehMesmaDuvida(config: Record<string, string>, tema: string, texto: string, anteriores: TurnoAnterior[], pendente: string | null = null): Promise<DecisaoCota> {
   const system = config.classificadorDuvida?.trim() || PROMPT_DUVIDA_RESERVA;
   const ultimas = anteriores.slice(-4).map(t => `${t.role === "user" ? "Usuario" : "JUDITH"}: ${t.content.slice(0, 500)}`).join("\n");
-  const user = `Duvida em andamento (primeira mensagem do tema):\n${tema.slice(0, 800)}\n\n${ultimas ? `Ultimas mensagens:\n${ultimas}\n\n` : ""}Nova mensagem do usuario:\n${texto.slice(0, 2000)}`;
+  const aberta = pendente?.trim() ? `Pergunta em aberto da JUDITH (a nova mensagem pode ser a resposta a ela; se for, e a MESMA duvida):\n${pendente.trim().slice(0, 600)}\n\n` : "";
+  const user = `Duvida em andamento (primeira mensagem do tema):\n${tema.slice(0, 800)}\n\n${ultimas ? `Ultimas mensagens:\n${ultimas}\n\n` : ""}${aberta}Nova mensagem do usuario:\n${texto.slice(0, 2000)}`;
   for (let tentativa = 0; tentativa < 2; tentativa++) {
     try {
       const response = await client.messages.create({ model: env.JUDITH_MODEL_CLASSIFICADOR ?? env.JUDITH_MODEL_HAIKU, max_tokens: 30, temperature: 0, system, messages: [{ role: "user", content: user }] });

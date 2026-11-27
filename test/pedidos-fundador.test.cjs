@@ -454,6 +454,91 @@ test('detectores de 26/11: cumprimento, saldo, documento na resposta, Word e cit
   assert.equal(parseInbound({ event: 'messages.upsert', instance: 'judith', data: { key: { remoteJid: '5541000000000@s.whatsapp.net', fromMe: false, id: 'm3' }, message: { conversation: 'oi' } } }).citacao, undefined);
 });
 
+// ---- pedidos do fundador de 27/11/2026 ----
+const { removerCitacoesSemFonte } = require(base + 'knowledge/citacoes.js');
+test('citação sem fonte no material sai da análise/redação, só ela', () => {
+  const material = 'Ficha A04: a renovação compulsória está na Lei nº 8.245/91, art. 51. O art. 45 da Lei do Inquilinato declara nulas as cláusulas que afastam o direito à renovação. Súmula 482 do STJ.';
+  const r = removerCitacoesSemFonte('A cláusula é nula. O STJ já decidiu (Súmula 410) que a renúncia não vale, conforme o art. 45 da Lei 8.245/91. Veja também o art. 90 da Lei 8.245.', material);
+  assert.equal(r.texto, 'A cláusula é nula. O STJ já decidiu que a renúncia não vale, conforme o art. 45 da Lei 8.245/91. Veja também.');
+  assert.deepEqual(r.removidas.map(x => x.citacao), ['Súmula 410', 'art. 90 da Lei 8.245']);
+  const ok = removerCitacoesSemFonte('Vale a Súmula 482 do STJ e a Lei 8.245/91.', material);
+  assert.deepEqual(ok.removidas, []);
+  assert.equal(ok.texto, 'Vale a Súmula 482 do STJ e a Lei 8.245/91.');
+  const lei = removerCitacoesSemFonte('Segundo a Lei 13.709/2018, os dados pessoais devem ser protegidos.', 'A LGPD (Lei nº 13.709, de 2018) trata de dados pessoais.');
+  assert.deepEqual(lei.removidas, [], 'número com ponto de milhar é o mesmo número');
+  const nada = removerCitacoesSemFonte('O prazo é de 30 dias e o valor é R$ 1.500.', '');
+  assert.deepEqual(nada.removidas, [], 'número solto não é citação');
+});
+
+const { lerDocx } = require(base + 'judith/docx.js');
+const { lerDocumento } = require(base + 'judith/leitura.js');
+test('Word .docx mantém a numeração automática das cláusulas (4.6 continua 4.6)', async () => {
+  const buffer = require('node:fs').readFileSync(path.join(__dirname, 'fixtures/contrato-numerado.docx'));
+  const texto = await lerDocx(buffer);
+  const linhas = texto.split('\n');
+  assert.ok(linhas.includes('CLÁUSULA 4 - DAS OBRIGAÇÕES'), texto);
+  assert.ok(linhas.includes('4.6. Observar a Cláusula 4.1 em caso de atraso.'), texto);
+  assert.ok(linhas.includes('4.1. Pagar o aluguel até o dia 5.'), texto);
+  assert.ok(linhas.includes('3.2. O reajuste é anual pelo IPCA.'), texto);
+  assert.ok(linhas.includes('VII - Primeiro item com estilo numerado'), 'numeração pelo estilo do parágrafo');
+  assert.ok(linhas.includes('• Item com marcador'), texto);
+  const lido = await lerDocumento(buffer.toString('base64'), 'application/octet-stream', 'contrato.docx');
+  assert.equal(lido.modelo, 'docx-numerado');
+  assert.match(lido.texto, /4\.6\. Observar/);
+});
+
+const { conteudoDeRisco, motivoDaUnidade, numerosEm } = require(base + 'knowledge/support.js');
+test('número que o cliente contou não precisa de prova na base', () => {
+  const unidade = 'Como faz só 5 dias, ele ainda está dentro do prazo de 7 dias.';
+  assert.deepEqual(numerosEm('foi pela internet, faz 5 dias'), ['5']);
+  assert.equal(conteudoDeRisco('Como faz só 5 dias, ele ainda está dentro do prazo.', ['5']), null);
+  assert.equal(conteudoDeRisco('Como faz só 5 dias, ele ainda está dentro do prazo.'), 'contém número, prazo, valor ou percentual');
+  const chunks = [{ id: 'c1', content: 'Venda pela internet: o cliente tem 7 dias para desistir.' }];
+  const voto = { index: 0, supported: true, evidence: [{ chunkId: 'c1', quote: 'o cliente tem 7 dias para desistir' }] };
+  assert.match(motivoDaUnidade(unidade, chunks, voto, 'pergunta'), /Número "5"/);
+  assert.equal(motivoDaUnidade(unidade, chunks, voto, 'pergunta', ['5']), null);
+  assert.match(motivoDaUnidade(unidade, chunks, voto, 'pergunta', ['9']), /Número "5"/, 'o 7 precisa de prova mesmo assim quando o cliente não o disse? não: o 7 está na prova; o 5 não veio do cliente');
+});
+
+test('pergunta em aberto: resposta curta à pergunta de esclarecimento continua a dúvida sem cobrar', async () => {
+  const agora = Date.now();
+  reset({
+    session: { id: 's1', fluxo: null, fluxoTipo: null, fluxoOcioso: 0, fluxoCobrado: false, duvidaTema: 'meu cliente quer devolver um produto', duvidaCobradaEm: new Date(agora - 50 * 60_000) },
+    messages: [
+      { role: 'USER', content: 'meu cliente quer devolver um produto', createdAt: new Date(agora - 51 * 60_000) },
+      { role: 'ASSISTANT', content: 'A compra foi na sua loja física ou pela internet/WhatsApp?', createdAt: new Date(agora - 50 * 60_000), meta: { funcao: 'duvida', clarify: true } },
+    ],
+  });
+  // O classificador de tema está mockado como "nova": a regra da pergunta em aberto decide antes dele.
+  const r = await enviar('foi pela internet, faz 5 dias');
+  assert.equal(r.cota.cobrou, false);
+  assert.equal(r.cota.motivo, 'resposta à pergunta em aberto');
+  assert.deepEqual(state.usos, []);
+  assert.deepEqual(state.asks[0].history.map(h => h.role), ['user', 'assistant']);
+
+  // Pergunta nova (com "?") não entra na regra: vai pro classificador, que aqui diz "nova".
+  reset({ session: { id: 's1', fluxo: null, fluxoTipo: null, fluxoOcioso: 0, fluxoCobrado: false, duvidaTema: 'devolução', duvidaCobradaEm: new Date(agora - 50 * 60_000) }, messages: [{ role: 'ASSISTANT', content: 'Foi pela internet?', meta: { funcao: 'duvida', clarify: true } }] });
+  const n = await enviar('posso demitir um funcionário em experiência?');
+  assert.equal(n.cota.cobrou, true);
+});
+
+test('cumprimento com documento em andamento: só o cumprimento forte sai do fluxo', () => {
+  assert.equal(tipoSmalltalk('oi', { fluxoAberto: true }), 'saudacao');
+  assert.equal(tipoSmalltalk('fala judith, bom dia\nbeleza?', { fluxoAberto: true }), 'saudacao');
+  assert.equal(tipoSmalltalk('beleza', { fluxoAberto: true }), null, 'pode ser resposta à coleta');
+  assert.equal(tipoSmalltalk('tudo bem', { fluxoAberto: true }), null);
+  assert.equal(tipoSmalltalk('beleza', {}), 'saudacao');
+  assert.equal(temDocumentoParaAnalise('analisa esse contrato, eu sou o inquilino: Cláusula 1 - prazo de 60 meses. Cláusula 2 - O LOCATÁRIO renuncia ao direito de renovação.', false), true, 'cláusulas coladas são documento');
+});
+
+const { gerarPdf } = require(base + 'judith/pdf.js');
+test('PDF: marca no rodapé e texto do rodapé editável com {data}', async () => {
+  const pdf = await gerarPdf('RECIBO\n\n' + 'Recebi de João Silva a quantia de R$ 500,00 pelo conserto da geladeira. '.repeat(40), { titulo: 'RECIBO', rodape: 'Gerado em {data}. Confira antes de assinar.' });
+  assert.ok(pdf.length > 5000);
+  assert.match(pdf.toString('latin1'), /\/Subtype ?\/Image/, 'a marca entra como imagem');
+  assert.ok(require('node:fs').existsSync(path.join(base, '../assets/judith-logo-rodape.png')));
+});
+
 // ---- módulos puros ----
 const { pascoa, feriadosNacionais, ehDiaUtil, ajustarDiaUtil, enesimoDiaUtil } = require(base + 'jobs/feriados.js');
 test('feriados nacionais e dias úteis', () => {

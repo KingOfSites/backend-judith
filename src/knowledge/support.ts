@@ -118,8 +118,15 @@ export function paragrafoSemCortes(paragrafo: string, cortadas: Set<number>): st
 const CITACAO_LEGAL = /\b(art|arts|artigo|artigos|inciso|par[aá]grafo|s[uú]mula|s[uú]mulas|decreto|portaria|medida provis[oó]ria|clt|cdc|cpc|cp|cc|cf|lgpd|marco civil|c[oó]digo (?:civil|penal|de defesa do consumidor|de processo civil|tribut[aá]rio)|constitui[cç][aã]o)\b/iu;
 // Lei com nome próprio ("Lei do Inquilinato", "Lei Maria da Penha") é citação; "a lei proíbe" é regra geral.
 const LEI_NOMEADA = /\b[Ll]ei (?:d[aeo]s? )?\p{Lu}/u;
-export function conteudoDeRisco(unit: string): string | null {
-  const t = semMarcadorDeLista(unit);
+// Números que o próprio cliente escreveu (pergunta e mensagens do assunto): fato do caso, não regra. "Como faz
+// só 5 dias, ele ainda está dentro do prazo" não precisa do 5 na base (pedido do fundador, 27/11/2026).
+export function numerosEm(texto: string): string[] {
+  return [...new Set(texto.match(/\d+(?:[.,]\d+)*/g) ?? [])];
+}
+const semNumerosDoCliente = (t: string, numeros: string[]) => numeros.length ? t.replace(/\d+(?:[.,]\d+)*/g, n => (numeros.includes(n) ? "" : n)) : t;
+
+export function conteudoDeRisco(unit: string, numerosDoCliente: string[] = []): string | null {
+  const t = semNumerosDoCliente(semMarcadorDeLista(unit), numerosDoCliente);
   if (/\d/.test(t) || /[§%]/.test(t) || /R\$/.test(t)) return "contém número, prazo, valor ou percentual";
   if (CITACAO_LEGAL.test(t) || LEI_NOMEADA.test(t)) return "cita lei, artigo ou súmula";
   return null;
@@ -135,7 +142,7 @@ const CABE_COERENCIA = new Set([MOTIVO_SEM_SUPORTE, MOTIVO_SEM_PROVA, MOTIVO_PRO
 
 // Motivo pelo qual uma unidade não tem suporte literal, ou null quando aprovada. O texto do motivo vai para o
 // registro (painel) e para a 2ª tentativa; não cita dado pessoal, só a regra que falhou.
-export function motivoDaUnidade(unit: string, chunks: Candidate[], r: VotoUnidade | undefined, question = ""): string | null {
+export function motivoDaUnidade(unit: string, chunks: Candidate[], r: VotoUnidade | undefined, question = "", numerosDoCliente: string[] = []): string | null {
   if (!r) return MOTIVO_SEM_VEREDICTO;
   if (r.supported !== true) return MOTIVO_SEM_SUPORTE;
   if (!Array.isArray(r.evidence)) return "Veredicto sem lista de evidências.";
@@ -150,7 +157,7 @@ export function motivoDaUnidade(unit: string, chunks: Candidate[], r: VotoUnidad
   if (/esquecimento/i.test(unit) && !/esquecimento/i.test(quotes)) return "A unidade fala em esquecimento e o trecho de prova não.";
   const quantities = semMarcadorDeLista(unit).match(/\d+(?:[.,]\d+)*/g) || [];
   const quoteNumbers: string[] = quotes.match(/\d+(?:[.,]\d+)*/g) ?? [];
-  const faltando = [...new Set(quantities.filter(n => !quoteNumbers.includes(n)))];
+  const faltando = [...new Set(quantities.filter(n => !quoteNumbers.includes(n) && !numerosDoCliente.includes(n)))];
   if (faltando.length) return `Número ${faltando.map(n => `"${n}"`).join(", ")} da unidade não aparece no trecho de prova.`;
   if (/\bmaioria\b/i.test(unit) && !/\bmaioria\b/i.test(quotes)) return "\"Maioria\" afirmado sem o termo no trecho de prova.";
   if (/[úu]nica exce[cç][aã]o/i.test(unit) && !/[úu]nica exce[cç][aã]o/i.test(quotes)) return "\"Única exceção\" afirmado sem o termo no trecho de prova.";
@@ -170,11 +177,11 @@ export function motivoDaUnidade(unit: string, chunks: Candidate[], r: VotoUnidad
 // Veredicto final da unidade: literal (trecho de prova), coerente (sem trecho, mas regra geral ou passo
 // prático no tema, sem conteúdo de risco, e o verificador a considerou coerente) ou barrada (com motivo).
 export type Veredicto = "literal" | "coerente" | "barrada";
-export function julgarUnidade(unit: string, chunks: Candidate[], r: VotoUnidade | undefined, question = ""): { veredicto: Veredicto; motivo: string | null } {
-  const motivo = motivoDaUnidade(unit, chunks, r, question);
+export function julgarUnidade(unit: string, chunks: Candidate[], r: VotoUnidade | undefined, question = "", numerosDoCliente: string[] = []): { veredicto: Veredicto; motivo: string | null } {
+  const motivo = motivoDaUnidade(unit, chunks, r, question, numerosDoCliente);
   if (motivo === null) return { veredicto: "literal", motivo: null };
   if (!CABE_COERENCIA.has(motivo)) return { veredicto: "barrada", motivo };
-  const risco = conteudoDeRisco(unit);
+  const risco = conteudoDeRisco(unit, numerosDoCliente);
   if (risco) return { veredicto: "barrada", motivo: `${motivo} Não cabe aprovação por coerência: ${risco}.` };
   if (r?.coherent === true) return { veredicto: "coerente", motivo: null };
   return { veredicto: "barrada", motivo: `${motivo} A verificação não a considerou regra geral ou passo prático coerente com o tema das fontes.` };
@@ -223,12 +230,13 @@ export async function verifySupport(question: string, userHistory: string[], ans
     const materialized = materializeEvidence(blocks[0]!.input, sources);
     const checked = materialized as { units?: VotoUnidade[] };
     const units = answer.split(/\n\s*\n/).filter(s => s.trim());
+    const numerosDoCliente = numerosEm([question, ...userHistory].join("\n"));
     // Cada unidade: literal, coerente ou barrada. A resposta tem suporte quando nenhuma foi barrada e o
     // veredicto cobre exatamente as unidades enviadas.
     const julgamentos = units.map((unit, index) => {
       const votos = checked.units?.filter(u => u.index === index) ?? [];
       const vote = votos.length === 1 ? votos[0] : undefined;
-      return { index, unit, vote, ...julgarUnidade(unit, chunks, vote, question) };
+      return { index, unit, vote, ...julgarUnidade(unit, chunks, vote, question, numerosDoCliente) };
     });
     const supported = Array.isArray(checked.units) && checked.units.length === units.length && units.length > 0 && julgamentos.every(j => j.veredicto !== "barrada");
     // Store validated evidence identifiers only, not another copy of the draft/user text.

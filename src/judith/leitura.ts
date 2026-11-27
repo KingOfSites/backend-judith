@@ -6,6 +6,7 @@
 import { env } from "../config/env.js";
 import mammoth from "mammoth";
 import WordExtractor from "word-extractor";
+import { lerDocx } from "./docx.js";
 
 export const LIMITE_PAGINAS = 20;
 export const LIMITE_CARACTERES = 60_000;
@@ -86,6 +87,13 @@ async function transcrever(base64: string, mimetype: string): Promise<{ texto: s
 export async function lerWord(buffer: Buffer, mime: string): Promise<{ texto: string; modelo: string }> {
   try {
     if (mime === MIME_DOCX) {
+      // Leitor próprio preserva a numeração automática das cláusulas ("4.6"); o mammoth a descarta.
+      try {
+        const texto = await lerDocx(buffer);
+        if (texto.trim().length >= 20) return { texto, modelo: "docx-numerado" };
+      } catch {
+        // cai no mammoth
+      }
       const r = await mammoth.extractRawText({ buffer });
       return { texto: r.value, modelo: "mammoth" };
     }

@@ -38,13 +38,18 @@ function soComPalavras(n: string, nucleo: RegExp, vocab: Set<string>, maximo: nu
   return palavras.length <= maximo && palavras.every(p => vocab.has(p));
 }
 
-export function tipoSmalltalk(text: string): TipoSmalltalk | null {
+// Com documento em andamento (coleta de dados), "beleza" ou "tudo bem" pode ser resposta à JUDITH; só o
+// cumprimento forte ("oi", "fala judith", "bom dia") sai do fluxo. Em 27/11/2026 "oi" e "fala judith, bom dia"
+// com análise aberta foram respondidos pelo modelo de análise.
+const NUCLEO_FORTE = /\b(oi|oie|oii|ola|opa|eai|e ai|fala|falae|salve|hey|hi|hello|bom dia|boa tarde|boa noite|boa madrugada)\b/;
+
+export function tipoSmalltalk(text: string, opts: { fluxoAberto?: boolean } = {}): TipoSmalltalk | null {
   const n = normalizar(text);
   if (!n || n.length > 80) return null;
   if (/^(qual (e )?(o )?seu nome|como voce se chama|quem e voce|voce e quem|quem e vc)$/.test(n)) return "quem_e_voce";
   if (soComPalavras(n, NUCLEO_AGRADECIMENTO, VOCAB_AGRADECIMENTO, 10)) return "agradecimento";
   if (soComPalavras(n, NUCLEO_DESPEDIDA, VOCAB_DESPEDIDA, 8)) return "despedida";
-  if (soComPalavras(n, NUCLEO_SAUDACAO, VOCAB_SAUDACAO, 8)) return "saudacao";
+  if (soComPalavras(n, opts.fluxoAberto ? NUCLEO_FORTE : NUCLEO_SAUDACAO, VOCAB_SAUDACAO, 8)) return "saudacao";
   return null;
 }
 
@@ -55,7 +60,7 @@ export function respostaSmalltalk(tipo: TipoSmalltalk, textos: { saudacao?: stri
   return "Sou a JUDITH, sua assistente para dúvidas jurídicas.";
 }
 
-export function smalltalk(text: string, textos: { saudacao?: string } = {}): string | null {
-  const tipo = tipoSmalltalk(text);
+export function smalltalk(text: string, textos: { saudacao?: string; fluxoAberto?: boolean } = {}): string | null {
+  const tipo = tipoSmalltalk(text, { fluxoAberto: textos.fluxoAberto });
   return tipo ? respostaSmalltalk(tipo, textos) : null;
 }

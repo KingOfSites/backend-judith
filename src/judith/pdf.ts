@@ -5,8 +5,9 @@ import PDFDocument from "pdfkit";
 import { existsSync } from "node:fs";
 import path from "node:path";
 
-// dist/judith/pdf.js → ../../assets (a pasta é copiada na imagem Docker).
-const LOGO = path.join(__dirname, "../../assets/judith-logo.jpg");
+// dist/judith/pdf.js → ../../assets (a pasta é copiada na imagem Docker). A marca do manual (lockup de
+// rodapé, 440x80) fica no rodapé de todas as páginas; o cabeçalho com a foto e o slogan saiu (fundador, 27/11/2026).
+const LOGO_RODAPE = path.join(__dirname, "../../assets/judith-logo-rodape.png");
 
 // Heurística de "documento pronto": a redação entregou o texto final, não uma pergunta de coleta.
 // Só um documento vira PDF. A versão anterior aceitava qualquer texto longo com a palavra
@@ -94,30 +95,14 @@ function trechos(linha: string): Trecho[] {
   return partes.map(p => (p.startsWith("**") && p.endsWith("**") ? { texto: p.slice(2, -2), negrito: true } : { texto: p, negrito: false }));
 }
 
-export async function gerarPdf(texto: string, opts: { titulo?: string; geradoEm?: Date } = {}): Promise<Buffer> {
+// rodape: texto editável no painel (Onboarding → rodapePdf), com {data}. Sem ele, só a marca e a página.
+export async function gerarPdf(texto: string, opts: { titulo?: string; geradoEm?: Date; rodape?: string } = {}): Promise<Buffer> {
   const titulo = latin1(opts.titulo ?? tituloDoDocumento(texto));
   const geradoEm = opts.geradoEm ?? new Date();
-  const doc = new PDFDocument({ size: "A4", margins: { top: 84, bottom: 72, left: 64, right: 64 }, bufferPages: true, info: { Title: titulo, Author: "JUDITH" } });
+  const doc = new PDFDocument({ size: "A4", margins: { top: 64, bottom: 80, left: 64, right: 64 }, bufferPages: true, info: { Title: titulo, Author: "JUDITH" } });
   const chunks: Buffer[] = [];
   doc.on("data", (c: Buffer) => chunks.push(c));
   const pronto = new Promise<Buffer>((resolve, reject) => { doc.on("end", () => resolve(Buffer.concat(chunks))); doc.on("error", reject); });
-
-  const cabecalho = () => {
-    // Guarda a fonte em uso: um parágrafo que continua na página seguinte não pode mudar de letra.
-    const estado = doc as unknown as { _font?: { name?: string }; _fontSize?: number; _fillColor?: unknown };
-    const fonteAtual = estado._font?.name ?? "Helvetica";
-    const tamanhoAtual = estado._fontSize ?? 10.5;
-    const y = 28;
-    if (existsSync(LOGO)) { try { doc.image(LOGO, 64, y, { width: 30, height: 30 }); } catch { /* sem logo */ } }
-    doc.font("Helvetica-Bold").fontSize(13).fillColor("#134D3B").text("JUDITH", 102, y + 8, { lineBreak: false });
-    doc.font("Helvetica").fontSize(8).fillColor("#6B7280").text("assistente jurídica e executiva", 160, y + 11, { lineBreak: false });
-    doc.moveTo(64, y + 40).lineTo(doc.page.width - 64, y + 40).lineWidth(0.6).strokeColor("#C4623A").stroke();
-    doc.font(fonteAtual).fontSize(tamanhoAtual).fillColor("#1F2937");
-    doc.x = 64;
-    doc.y = 84;
-  };
-  doc.on("pageAdded", cabecalho);
-  cabecalho();
 
   doc.font("Helvetica-Bold").fontSize(15).fillColor("#134D3B").text(titulo.toUpperCase(), { align: "center" });
   doc.moveDown(0.8);
@@ -152,18 +137,22 @@ export async function gerarPdf(texto: string, opts: { titulo?: string; geradoEm?
     doc.moveDown(0.25);
   }
 
-  // Rodapé em todas as páginas, com numeração.
+  // Rodapé em todas as páginas: marca à esquerda, texto editável no meio, numeração à direita.
   const total = doc.bufferedPageRange().count;
   const data = geradoEm.toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" });
+  const rodape = latin1((opts.rodape ?? "").replace(/\{data\}/g, data).trim());
+  const temLogo = existsSync(LOGO_RODAPE);
   for (let i = 0; i < total; i++) {
     doc.switchToPage(i);
     // O rodapé fica abaixo da margem inferior; sem zerar a margem, o pdfkit abriria página nova.
     doc.page.margins.bottom = 0;
-    const y = doc.page.height - 54;
-    doc.moveTo(64, y - 8).lineTo(doc.page.width - 64, y - 8).lineWidth(0.4).strokeColor("#D1D5DB").stroke();
-    doc.font("Helvetica").fontSize(7.5).fillColor("#6B7280")
-      .text(`Documento gerado pela JUDITH em ${data}. Modelo de referência: deve passar por um advogado antes de ser usado.`, 64, y, { width: doc.page.width - 128 - 60, lineBreak: false })
-      .text(`Página ${i + 1} de ${total}`, doc.page.width - 64 - 60, y, { width: 60, align: "right", lineBreak: false });
+    const y = doc.page.height - 58;
+    doc.moveTo(64, y - 10).lineTo(doc.page.width - 64, y - 10).lineWidth(0.4).strokeColor("#D1D5DB").stroke();
+    let xTexto = 64;
+    if (temLogo) { try { doc.image(LOGO_RODAPE, 64, y - 1, { height: 16 }); xTexto = 64 + 88 + 14; } catch { /* sem marca */ } }
+    doc.font("Helvetica").fontSize(7.5).fillColor("#6B7280");
+    if (rodape) doc.text(rodape, xTexto, y, { width: doc.page.width - xTexto - 64 - 66, lineGap: 1 });
+    doc.text(`Página ${i + 1} de ${total}`, doc.page.width - 64 - 60, y, { width: 60, align: "right", lineBreak: false });
   }
   doc.end();
   return pronto;
