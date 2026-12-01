@@ -52,7 +52,9 @@ export type LlmResponse = {
   raciocinio?: "none" | "low" | "high" | "max";
 };
 
-export type LlmOptions = { timeout?: number; maxRetries?: number };
+// fallback: false desliga a troca de fornecedor (o verificador de suporte usa, porque o modelo reserva
+// devolve o veredicto em outro formato e a resposta sai cortada em vez de retida como falha técnica).
+export type LlmOptions = { timeout?: number; maxRetries?: number; fallback?: boolean };
 
 export type Fornecedor = "google" | "openai" | "deepseek" | "anthropic";
 
@@ -441,7 +443,7 @@ export async function gerar(req: LlmRequest, options: LlmOptions = {}): Promise<
 
   // Esgotou: troca de fornecedor, uma vez. Só vale se o fallback for de outro fornecedor.
   const fallback = env.JUDITH_MODEL_FALLBACK;
-  if (fallback && fallback !== req.model && fornecedorDe(fallback) !== fornecedorDe(req.model)) {
+  if (options.fallback !== false && fallback && fallback !== req.model && fornecedorDe(fallback) !== fornecedorDe(req.model)) {
     const reason = ultimo instanceof Error ? ultimo.message.slice(0, 200) : "falha transitória";
     console.warn(JSON.stringify({ msg: "llm.fallback", from: req.model, to: fallback, reason }));
     const resposta = await despachar({ ...req, model: fallback }, options);

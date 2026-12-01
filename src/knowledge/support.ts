@@ -213,7 +213,10 @@ export async function verifySupport(question: string, userHistory: string[], ans
   // source. The same scope exclusion is used by generation and remains audited.
   const sources = chunks.filter(c => !accidentSourceForDefect(question, c.chapter));
   const excludedSourceIds = chunks.filter(c => !sources.includes(c)).map(c => c.id);
-  const client = new Llm({ timeout: 30000, maxRetries: 0 });
+  // Sem troca de fornecedor: em 01/12/2026 o verificador caiu no modelo reserva (gpt-4.1-mini), que devolveu
+  // um veredicto que não cobria as unidades, e a resposta saiu com 6 de 7 partes cortadas em vez de retida.
+  // Uma nova tentativa no mesmo modelo e, se não der, falha técnica.
+  const client = new Llm({ timeout: 45_000, maxRetries: 1, fallback: false });
   const started = Date.now();
   let metrics: Record<string, unknown> = { model: env.JUDITH_MODEL_AUDITORIA ?? env.JUDITH_MODEL_HAIKU };
   try {
@@ -224,7 +227,7 @@ export async function verifySupport(question: string, userHistory: string[], ans
       tool_choice: { type: "tool", name: "support_verdict" },
       messages: [{ role: "user", content: JSON.stringify({ question, userHistory, units: answer.split(/\n\s*\n/).filter(s => s.trim()), sources: sources.map(c => ({ id: c.id, chapter: c.chapter, subchapter: c.subchapter, lines: c.content.split("\n").map((text, line) => ({ line, text })) })) }) }],
     });
-    metrics = { model: response.model, requestId: response.id, latencyMs: Date.now() - started, usage: response.usage };
+    metrics = { model: response.model, requestId: response.id, latencyMs: Date.now() - started, usage: response.usage, ...(response.fallback ? { fallback: response.fallback } : {}) };
     const blocks = response.content.filter(b => b.type === "tool_use" && b.name === "support_verdict");
     if (response.stop_reason === "max_tokens" || blocks.length !== 1 || blocks[0]!.type !== "tool_use") throw new Error();
     const materialized = materializeEvidence(blocks[0]!.input, sources);
@@ -238,6 +241,10 @@ export async function verifySupport(question: string, userHistory: string[], ans
       const vote = votos.length === 1 ? votos[0] : undefined;
       return { index, unit, vote, ...julgarUnidade(unit, chunks, vote, question, numerosDoCliente) };
     });
+    // Veredicto que não cobre cada unidade exatamente uma vez (resposta truncada, índices trocados) é falha da
+    // verificação, não motivo pra cortar unidades: a resposta fica retida como falha técnica (fundador, 01/12/2026).
+    const semVeredicto = julgamentos.filter(j => !j.vote).map(j => j.index);
+    if (semVeredicto.length) throw Object.assign(new Error("veredicto incompleto"), { cobertura: { unidades: units.length, votos: checked.units?.length ?? 0, semVeredicto } });
     const supported = Array.isArray(checked.units) && checked.units.length === units.length && units.length > 0 && julgamentos.every(j => j.veredicto !== "barrada");
     // Store validated evidence identifiers only, not another copy of the draft/user text.
     const evidence = supported ? julgamentos.filter(j => j.veredicto === "literal").map(j => ({ index: j.index, chunkIds: j.vote!.evidence!.map(e => e.chunkId) })) : [];
@@ -255,5 +262,8 @@ export async function verifySupport(question: string, userHistory: string[], ans
       return [{ index, reason: motivo, detail: typeof vote?.analysis === "string" ? vote.analysis.slice(0, 1200) : "" }];
     });
     return { supported, requestId: response.id, model: response.model, policyVersion: SUPPORT_POLICY_VERSION, sourceIds: sources.map(c => c.id), excludedSourceIds, evidence, coherentUnits, metrics, feedback };
-  } catch { throw Object.assign(new KnowledgeSearchError("SUPPORT_UNAVAILABLE"), { verificationMetrics: { ...metrics, latencyMs: Date.now() - started } }); }
+  } catch (error) {
+    const cobertura = error && typeof error === "object" && "cobertura" in error ? (error as { cobertura: unknown }).cobertura : undefined;
+    throw Object.assign(new KnowledgeSearchError("SUPPORT_UNAVAILABLE"), { verificationMetrics: { ...metrics, latencyMs: Date.now() - started, ...(cobertura ? { cobertura } : {}) } });
+  }
 }

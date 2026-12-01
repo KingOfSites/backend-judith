@@ -11,7 +11,25 @@ const http: AxiosInstance = axios.create({
 
 // Doc: POST /message/sendText/{instance}
 // Retorna o id da mensagem enviada no WhatsApp (usado para associar reações), ou null.
+// Em 01/12/2026 o Evolution devolveu HTTP 500 por alguns minutos e as respostas (e o aviso de falha) se
+// perderam. Erro 5xx ou de rede ganha uma nova tentativa depois de uma pausa curta; 4xx não (não foi enviado
+// por erro nosso, repetir não ajuda).
+const ESPERA_NOVA_TENTATIVA_MS = env.NODE_ENV === "test" ? 10 : 2_500;
+
 export async function sendText(toNumber: string, textoOriginal: string, inboundMessageId?: string): Promise<string | null> {
+  try {
+    return await enviarTexto(toNumber, textoOriginal, inboundMessageId);
+  } catch (error) {
+    const status = error instanceof Error && /HTTP (\d{3}|unavailable)/.exec(error.message)?.[1];
+    if (status && (status === "unavailable" || Number(status) >= 500)) {
+      await new Promise(r => setTimeout(r, ESPERA_NOVA_TENTATIVA_MS));
+      return enviarTexto(toNumber, textoOriginal, inboundMessageId);
+    }
+    throw error;
+  }
+}
+
+async function enviarTexto(toNumber: string, textoOriginal: string, inboundMessageId?: string): Promise<string | null> {
   // Markdown do modelo → marcação do WhatsApp (** vira *). O histórico guarda o original.
   const text = paraWhatsApp(textoOriginal);
   const fingerprint = (value: string) => createHash("sha256").update(value).digest("hex");
