@@ -56,6 +56,7 @@ export type AskOutput = {
   raciocinio?: string;
   // Análise e redação: citações (súmula, artigo, lei) sem fonte no material carregado, retiradas do texto.
   citacoesRemovidas?: CitacaoRemovida[];
+  citacoesConferidas?: number;
 };
 
 function modelIdFor(tier: ModelTier): string {
@@ -280,12 +281,14 @@ export async function askJudith(input: AskInput): Promise<AskOutput> {
     // Análise e redação não passam pela verificação de suporte. Citação (súmula, artigo, lei, decreto) que não
     // está no material recebido (prompts, regras, fichas, documento, mensagens do cliente) sai do texto, só ela.
     let citacoesRemovidas: CitacaoRemovida[] | undefined;
+    let citacoesConferidas: number | undefined;
     if (!context) {
       const material = [...system.map(b => b.text), ...history.filter(t => t.role === "user").map(t => t.content), input.userMessage].join("\n");
       const conferido = removerCitacoesSemFonte(text, material);
+      citacoesConferidas = conferido.conferidas;
       if (conferido.removidas.length) { text = conferido.texto; citacoesRemovidas = conferido.removidas; }
     }
-    return { text, model: response.model || model, ...totals, ...(context ? { tentativas: attempts.length } : {}), ...(response.raciocinio ? { raciocinio: response.raciocinio } : {}), ...(response.fallback ? { fallback: response.fallback } : {}), ...(citacoesRemovidas ? { citacoesRemovidas } : {}) };
+    return { text, model: response.model || model, ...totals, ...(context ? { tentativas: attempts.length } : {}), ...(response.raciocinio ? { raciocinio: response.raciocinio } : {}), ...(response.fallback ? { fallback: response.fallback } : {}), ...(citacoesRemovidas ? { citacoesRemovidas } : {}), ...(citacoesConferidas !== undefined ? { citacoesConferidas } : {}) };
   }
   throw new KnowledgeSearchError("SUPPORT_INSUFFICIENT");
 }

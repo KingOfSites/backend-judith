@@ -51,15 +51,19 @@ function limpar(texto: string): string {
     .replace(/\s+([.!?])\s*$/gm, "$1");
 }
 
-// Remove da resposta as citações que não aparecem no material. Devolve o texto limpo e o que saiu.
-export function removerCitacoesSemFonte(texto: string, material: string): { texto: string; removidas: CitacaoRemovida[] } {
+// Remove da resposta as citações que não aparecem no material. Devolve o texto limpo, o que saiu e quantas
+// citações foram conferidas ao todo (o painel mostra "citações conferidas: N", mesmo quando nada foi retirado).
+export function removerCitacoesSemFonte(texto: string, material: string): { texto: string; removidas: CitacaoRemovida[]; conferidas: number } {
   const base = normalizarMaterial(material);
   const removidas: CitacaoRemovida[] = [];
   const cortes: { inicio: number; fim: number; citacao: string; tipo: string }[] = [];
+  let conferidas = 0;
   for (const padrao of PADROES) {
     for (const m of texto.matchAll(padrao.regex)) {
       const numero = m[1];
-      if (!numero || padrao.presente(normalizar(numero), base)) continue;
+      if (!numero) continue;
+      conferidas++;
+      if (padrao.presente(normalizar(numero), base)) continue;
       let inicio = m.index!;
       const antes = texto.slice(Math.max(0, inicio - 40), inicio);
       const conectivo = antes.match(CONECTIVO);
@@ -67,7 +71,7 @@ export function removerCitacoesSemFonte(texto: string, material: string): { text
       cortes.push({ inicio, fim: m.index! + m[0].length, citacao: m[0].trim(), tipo: padrao.tipo });
     }
   }
-  if (!cortes.length) return { texto, removidas };
+  if (!cortes.length) return { texto, removidas, conferidas };
   // Cortes de trás pra frente, sem sobreposição (a citação maior, "art. 45 da Lei 8.245", engloba a menor).
   cortes.sort((a, b) => b.inicio - a.inicio || b.fim - a.fim);
   let saida = texto;
@@ -78,5 +82,5 @@ export function removerCitacoesSemFonte(texto: string, material: string): { text
     removidas.unshift({ citacao: c.citacao, tipo: c.tipo });
     limite = c.inicio;
   }
-  return { texto: limpar(saida), removidas };
+  return { texto: limpar(saida), removidas, conferidas };
 }

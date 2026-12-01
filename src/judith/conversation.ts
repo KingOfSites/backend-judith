@@ -579,6 +579,7 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
           ...(result.fallback ? { fallback: result.fallback } : {}),
           ...(result.clarify ? { clarify: true } : {}),
           ...(result.citacoesRemovidas?.length ? { citacoesRemovidas: result.citacoesRemovidas.map(c => c.citacao) } : {}),
+          ...(result.citacoesConferidas !== undefined ? { citacoesConferidas: result.citacoesConferidas } : {}),
           ...(documento ? { pdf: documento.fileName, entrega: "pdf", ...(pdfDeRespostaAnterior ? { pdfDe: "resposta anterior" } : {}) } : {}),
           ...(entregaEmTexto ? { entrega: "texto" } : {}),
           ...(plano && plano.funcao !== "duvida"
