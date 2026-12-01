@@ -11,21 +11,21 @@ const http: AxiosInstance = axios.create({
 
 // Doc: POST /message/sendText/{instance}
 // Retorna o id da mensagem enviada no WhatsApp (usado para associar reações), ou null.
-// Em 01/12/2026 o Evolution devolveu HTTP 500 por alguns minutos e as respostas (e o aviso de falha) se
-// perderam. Erro 5xx ou de rede ganha uma nova tentativa depois de uma pausa curta; 4xx não (não foi enviado
-// por erro nosso, repetir não ajuda).
-const ESPERA_NOVA_TENTATIVA_MS = env.NODE_ENV === "test" ? 10 : 2_500;
+// Em 01/12/2026 o Evolution devolveu HTTP 500 por alguns minutos (de manhã e de novo às 14:22) e as respostas
+// (e o aviso de falha) se perderam. Erro 5xx ou de rede ganha até duas novas tentativas, com pausa crescente;
+// 4xx não (não foi enviado por erro nosso, repetir não ajuda).
+const ESPERAS_NOVA_TENTATIVA_MS = env.NODE_ENV === "test" ? [10, 10] : [2_500, 7_500];
 
 export async function sendText(toNumber: string, textoOriginal: string, inboundMessageId?: string): Promise<string | null> {
-  try {
-    return await enviarTexto(toNumber, textoOriginal, inboundMessageId);
-  } catch (error) {
-    const status = error instanceof Error && /HTTP (\d{3}|unavailable)/.exec(error.message)?.[1];
-    if (status && (status === "unavailable" || Number(status) >= 500)) {
-      await new Promise(r => setTimeout(r, ESPERA_NOVA_TENTATIVA_MS));
-      return enviarTexto(toNumber, textoOriginal, inboundMessageId);
+  for (let tentativa = 0; ; tentativa++) {
+    try {
+      return await enviarTexto(toNumber, textoOriginal, inboundMessageId);
+    } catch (error) {
+      const status = error instanceof Error && /HTTP (\d{3}|unavailable)/.exec(error.message)?.[1];
+      const espera = ESPERAS_NOVA_TENTATIVA_MS[tentativa];
+      if (!status || (status !== "unavailable" && Number(status) < 500) || espera === undefined) throw error;
+      await new Promise(r => setTimeout(r, espera));
     }
-    throw error;
   }
 }
 

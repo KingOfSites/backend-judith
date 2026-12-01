@@ -16,8 +16,8 @@ for(const text of ['Teste de conexão JUDITH','Oi! 👋\nLeia https://example.in
 }
 assert.equal(calls.length,2);
 });
-test('HTTP 5xx failure is sanitized and retried once by sendText',async t=>{
+test('HTTP 5xx failure is sanitized and retried twice by sendText',async t=>{
 const logs=[];t.mock.method(console,'error',s=>logs.push(s));fail=true;const before=calls.length;
 await assert.rejects(sendText('551100004822','PRIVATE','in-id'),e=>e.message==='Evolution sendText failed (HTTP 503)'&&!e.config);
-assert.equal(calls.length,before+2);assert.equal(JSON.parse(logs[0]).httpStatus,503);assert.ok(!logs[0].includes('SECRET'));assert.ok(!logs[0].includes('PRIVATE'));
+assert.equal(calls.length,before+3);assert.equal(JSON.parse(logs[0]).httpStatus,503);assert.ok(!logs[0].includes('SECRET'));assert.ok(!logs[0].includes('PRIVATE'));
 });

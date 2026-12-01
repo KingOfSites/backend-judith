@@ -405,8 +405,9 @@ test('sessão: pendência mantém a sessão aberta por 2 h (dúvida) e 72 h (doc
   assert.equal(sessaoAberta({ lastSeenAt: min(130), fluxo: null, duvidaCobradaEm: min(131) }), false);
   assert.equal(sessaoAberta({ lastSeenAt: min(48 * 60), fluxo: 'redacao', duvidaCobradaEm: null }), true, 'documento em aberto: 72 h');
   assert.equal(sessaoAberta({ lastSeenAt: min(80 * 60), fluxo: 'analise', duvidaCobradaEm: null }), false);
-  assert.equal(temDocumentoParaAnalise('analisa esse contrato pra mim', false), false);
-  assert.equal(temDocumentoParaAnalise('x', true), true);
+  assert.equal(temDocumentoParaAnalise('analisa esse contrato pra mim', null), false);
+  assert.equal(temDocumentoParaAnalise('x', { caracteres: 2000 }), true);
+  assert.equal(temDocumentoParaAnalise('x', { caracteres: 186 }), false, 'print de conversa não é documento');
 });
 
 const { tipoSmalltalk } = require(base + 'judith/smalltalk.js');
@@ -528,7 +529,7 @@ test('cumprimento com documento em andamento: só o cumprimento forte sai do flu
   assert.equal(tipoSmalltalk('beleza', { fluxoAberto: true }), null, 'pode ser resposta à coleta');
   assert.equal(tipoSmalltalk('tudo bem', { fluxoAberto: true }), null);
   assert.equal(tipoSmalltalk('beleza', {}), 'saudacao');
-  assert.equal(temDocumentoParaAnalise('analisa esse contrato, eu sou o inquilino: Cláusula 1 - prazo de 60 meses. Cláusula 2 - O LOCATÁRIO renuncia ao direito de renovação.', false), true, 'cláusulas coladas são documento');
+  assert.equal(temDocumentoParaAnalise('analisa esse contrato, eu sou o inquilino: Cláusula 1 - prazo de 60 meses. Cláusula 2 - O LOCATÁRIO renuncia ao direito de renovação.', null), true, 'cláusulas coladas são documento');
 });
 
 const { gerarPdf } = require(base + 'judith/pdf.js');
@@ -537,6 +538,35 @@ test('PDF: marca no rodapé e texto do rodapé editável com {data}', async () =
   assert.ok(pdf.length > 5000);
   assert.match(pdf.toString('latin1'), /\/Subtype ?\/Image/, 'a marca entra como imagem');
   assert.ok(require('node:fs').existsSync(path.join(base, '../assets/judith-logo-rodape.png')));
+});
+
+// ---- pedidos do fundador de 01/12/2026 ----
+const TIPO_TESTE = { etiqueta: 'prestacao_servico', nome: 'Prestação', composicao: [], analise: [], composicaoExtras: [], analiseExtras: [], desviaRedacao: false, mensagemDesvio: null, consultaBase: false, ativo: true, ordem: 0 };
+test('saldo, lembretes e atendente valem com documento em andamento', async () => {
+  reset({ tipos: [TIPO_TESTE], session: { id: 's1', fluxo: 'analise', fluxoTipo: 'prestacao_servico', fluxoOcioso: 0, fluxoCobrado: true, duvidaTema: null, duvidaCobradaEm: null } });
+  const c = await enviar('quantas dúvidas restam?');
+  assert.equal(c.autoatendimento, 'cota');
+  assert.match(c.replies[0], /Seu uso neste mês/);
+  assert.equal(state.asks.length, 0);
+  reset({ tipos: [TIPO_TESTE], session: { id: 's1', fluxo: 'redacao', fluxoTipo: 'prestacao_servico', fluxoOcioso: 0, fluxoCobrado: true, duvidaTema: null, duvidaCobradaEm: null } });
+  const h = await enviar('quero falar com um atendente');
+  assert.equal(h.pedidoHumano, true);
+  assert.equal(state.asks.length, 0);
+});
+
+test('print de conversa enviado como imagem não cobra análise; "manda em pdf" acha o documento fora da janela e não repete o "não consigo"', async () => {
+  reset({ intencao: 'analise', reply: 'Isso é só um aviso do sistema.' });
+  const leitura = { texto: 'quantas dúvidas restam? 14:21\n\nOpa, deu uma travadinha aqui do meu lado.', paginas: null, caracteres: 80, modelo: 'mock', mimetype: 'image/jpeg' };
+  const r = await enviar('', { hasAttachment: true, anexo: { leitura } });
+  assert.deepEqual(state.usos, [], 'imagem com pouco texto não é documento');
+  assert.match(r.cota.motivo, /sem documento/);
+
+  reset({ reply: 'Luiz, aqui no chat eu não consigo gerar o arquivo em PDF diretamente. Posso te mandar o texto.', intencao: 'redacao', messages: Array.from({ length: 18 }, (_, i) => ({ role: i % 2 ? 'ASSISTANT' : 'USER', content: `turno ${i}` })) });
+  prisma.message.findMany = async ({ where, take }) => where?.role === 'ASSISTANT' ? [{ content: recibo }] : state.messages.slice(-take).map(m => ({ ...m }));
+  const p = await enviar('consegue me mandar em pdf?');
+  assert.ok(p.documento, 'PDF do recibo gravado antes da janela');
+  assert.deepEqual(p.replies, [], 'o "não consigo gerar PDF" do modelo não sai');
+  prisma.message.findMany = async () => state.messages.slice(-16).map(m => ({ ...m }));
 });
 
 // ---- módulos puros ----

@@ -87,11 +87,13 @@ async function loadHistory(sessionId: string): Promise<TurnoSalvo[]> {
     });
 }
 
-// Análise cobra pelo documento, não pelo pedido: arquivo lido ou texto colado com corpo de documento
-// (cláusulas coladas contam como documento).
-export function temDocumentoParaAnalise(texto: string, anexoLido: boolean): boolean {
+// Análise cobra pelo documento, não pelo pedido: arquivo lido com texto de verdade ou texto colado com corpo
+// de documento (cláusulas coladas contam). Em 01/12/2026 um print de conversa (186 caracteres) cobrou uma análise.
+export const MINIMO_DOCUMENTO = 300;
+export function temDocumentoParaAnalise(texto: string, anexo: { caracteres: number } | null): boolean {
+  if (anexo) return anexo.caracteres >= MINIMO_DOCUMENTO;
   const t = texto.replace(/\s+/g, " ").trim();
-  return anexoLido || t.length >= 300 || (t.match(/\bcl[áa]usulas?\b|\bart(?:igo)?s?\.?\s*\d/giu) ?? []).length >= 2;
+  return t.length >= MINIMO_DOCUMENTO || (t.match(/\bcl[áa]usulas?\b|\bart(?:igo)?s?\.?\s*\d/giu) ?? []).length >= 2;
 }
 
 // Área usada na pergunta anterior mais recente desta sessão (dentro da mesma janela de
@@ -281,7 +283,9 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
     return { replies: [mensagem], userId: user.id, sessionId: session.id, ...extra };
   };
 
-  if (!fluxoAberto && !anexoLido) {
+  // Esses pedidos valem mesmo com documento em andamento: em 01/12/2026 "quantas dúvidas restam?" com uma
+  // análise aberta foi pro modelo e saiu retida. Nenhum deles se confunde com resposta de coleta.
+  if (!anexoLido) {
     // Cancelar a assinatura da JUDITH: pede confirmação com o uso do mês. Sem modelo e sem cota.
     if (isPedidoCancelamento(texto)) return fixo(await iniciarCancelamento(user), { funcao: "cancelamento", etapa: "pedido" }, { cancelamento: "pedido" });
     // LGPD: exclusão dos dados (ou desistência dela).
@@ -402,7 +406,7 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
   }
   // Análise cobra pelo documento, não pelo pedido: "analisa esse contrato pra mim" sem arquivo é só a
   // abertura da coleta. Em 26/11/2026 o pedido e o documento cobraram duas análises.
-  if (route.funcao === "analise" && cobrar && !temDocumentoParaAnalise(texto, Boolean(anexoLido))) {
+  if (route.funcao === "analise" && cobrar && !temDocumentoParaAnalise(texto, anexoLido ? anexoLido.leitura : null)) {
     cobrar = false;
     cotaMotivo = "pedido de análise sem documento: cobra quando o documento chegar";
   }
@@ -517,8 +521,13 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
     // nesta sessão. Em 24/11 o modelo respondeu "Claro! O PDF está pronto" e nada chegou.
     let extraido = extrairDocumento(result.text);
     if (!extraido && /\bpdf\b/i.test(texto) && !pediuEmTexto(texto)) {
-      const anterior = [...history].reverse().find(h => h.role === "assistant" && extrairDocumento(h.content));
-      if (anterior) { extraido = extrairDocumento(anterior.content); pdfDeRespostaAnterior = true; }
+      // Procura na janela e, se o documento ficou mais atrás na sessão, nas últimas 40 respostas gravadas.
+      let anterior = [...history].reverse().find(h => h.role === "assistant" && extrairDocumento(h.content))?.content;
+      if (!anterior) {
+        const antigas = await prisma.message.findMany({ where: { sessionId: session.id, role: MessageRole.ASSISTANT }, orderBy: { createdAt: "desc" }, take: 40, select: { content: true } }).catch(() => []);
+        anterior = antigas.find(m => extrairDocumento(m.content))?.content;
+      }
+      if (anterior) { extraido = extrairDocumento(anterior); pdfDeRespostaAnterior = true; }
     }
     if (extraido) {
       const mensagemEntrega = textos.entregaDocumento !== TEXTOS_RESERVA.entregaDocumento
@@ -530,7 +539,9 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
       } else {
         try {
           const pdf = await gerarPdf(extraido.documento, { titulo: extraido.titulo, rodape: textos.rodapePdf });
-          const textoAntes = pdfDeRespostaAnterior ? result.text.trim() : [extraido.antes, extraido.depois].filter(Boolean).join("\n\n");
+          // Reaproveitando o documento: se o modelo disse que "não consegue gerar PDF", esse texto não sai; o PDF sai.
+          const negouPdf = /n[ãa]o (?:consigo|tenho como|posso|consegue)[^.\n]{0,60}(?:pdf|arquivo)|(?:pdf|arquivo)[^.\n]{0,40}n[ãa]o (?:consigo|tenho como)/i.test(result.text);
+          const textoAntes = pdfDeRespostaAnterior ? (negouPdf ? "" : result.text.trim()) : [extraido.antes, extraido.depois].filter(Boolean).join("\n\n");
           documento = { pdf, fileName: nomeDoArquivo(extraido.titulo), titulo: extraido.titulo, mensagemEntrega, ...(textoAntes ? { textoAntes } : {}) };
         } catch (error) {
           entregaEmTexto = true;
