@@ -26,61 +26,131 @@ function linhaDeTitulo(bruta: string): boolean {
   const t = limparMarcas(bruta);
   if (t.length < 4 || t.length > 90 || /[?!]/.test(t)) return false;
   if (!TITULO_DOCUMENTO.test(t)) return false;
-  const destaque = /^\s*(#{1,3}\s|\*\*)/.test(bruta) || t === t.toUpperCase();
+  const destaque = /^\s*(#{1,3}\s|\*\S)/.test(bruta) || t === t.toUpperCase();
   return destaque && !/^(pelo presente|importante)/i.test(t) || /^(CL[ÁA]USULA|CONTRATO|RECIBO|NOTIFICA|DECLARA|PROCURA|TERMO DE|DISTRATO|REQUERIMENTO|PETI|ADVERT|CARTA DE|INSTRUMENTO|EXCELENT)/.test(t);
 }
 
 // Bloco de fim com cara de conversa ("Qualquer ajuste, me avisa", "Quer que eu mude algo?").
 function pareceFecho(bloco: string): boolean {
   const t = bloco.trim();
-  if (!t || t.length > 500) return false;
-  return /\?/.test(t) || EMOJI.test(t) || ABERTURA_DE_CONVERSA.test(limparMarcas(t.split("\n")[0] ?? "")) || /\b(me avisa|me fala|qualquer (ajuste|dúvida|duvida|coisa)|se quiser|posso (ajustar|mudar|incluir)|quer que eu)\b/i.test(t);
+  if (!t || t.length > 1500 || ASSINATURA.test(t) || /^\W*CL[ÁA]USULA/im.test(t)) return false;
+  return /\?/.test(t) || EMOJI.test(t) || OBSERVACAO.test(inicioLimpo(t)) || QUER_MUDAR.test(t) || ABERTURA_DE_CONVERSA.test(limparMarcas(t.split("\n")[0] ?? "")) || /\b(me avisa|me fala|qualquer (ajuste|dúvida|duvida|coisa)|se quiser|posso (ajustar|mudar|incluir)|quer que eu)\b/i.test(t);
 }
 
 export type DocumentoExtraido = { documento: string; titulo: string; antes: string; depois: string };
 
+// Marcas que o modelo põe em volta do documento (REGRA_MARCAS_DOCUMENTO): dizem onde ele começa e acaba sem
+// adivinhação. Nunca chegam ao cliente.
+const MARCA_INICIO = /^[ \t*_`]*\[\[\s*DOCUMENTO\s*\]\][ \t*_`]*$/im;
+const MARCA_FIM = /^[ \t*_`]*\[\[\s*(?:\/|FIM(?:\s+DO)?\s+)\s*DOCUMENTO\s*\]\][ \t*_`]*$/im;
+const MARCA_QUALQUER = /\[\[\s*(?:\/|FIM(?:\s+DO)?\s+)?\s*DOCUMENTO\s*\]\]/gi;
+
+export const REGRA_MARCAS_DOCUMENTO = `# Entrega do documento (regra técnica fixa)
+Sempre que escrever o documento, escreva-o INTEIRO (inclusive depois de um ajuste, nunca só o trecho mudado) entre duas linhas com estas marcas, sozinhas na linha:
+[[DOCUMENTO]]
+(título na primeira linha e o texto completo, até as assinaturas)
+[[/DOCUMENTO]]
+Entre as marcas vai só o que as partes assinam. Observação, aviso, dica, explicação ou pergunta ao cliente ("Quer ajustar alguma coisa?") fica fora das marcas.
+Enquanto ainda faltar dado e você só estiver perguntando, não use as marcas.
+O sistema transforma em PDF o que está entre as marcas e envia sozinho: não pergunte se o cliente quer o PDF e não diga que não consegue gerar.`;
+
+export function semMarcas(texto: string): string {
+  return texto.replace(MARCA_QUALQUER, "").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+const ASSINATURA = /_{4,}/;
+const OBSERVACAO = /^(?:observa[çc](?:[ãa]o|[õo]es)|obs\b|importante|aten[çc][ãa]o|aviso|lembrete|lembre|dica|nota\b|antes de assinar|pontos? (?:de aten|importante))/i;
+const FALA_COM_CLIENTE = /\b(?:voc[êe]|pra voc[êe]|te (?:recomendo|sugiro|aviso)|deixei|coloquei|inclu[íi]|usei)\b/i;
+const QUER_MUDAR = /\b(?:quer|deseja|gostaria de|precisa) (?:que eu )?(?:ajust|mud|alter|inclu|acrescent|revis|troc)/i;
+const inicioLimpo = (t: string) => limparMarcas(t).replace(/^[^\p{L}\d]+/u, "");
+
+function linhaDeConversa(linha: string): boolean {
+  const t = inicioLimpo(linha);
+  if (!t) return EMOJI.test(linha);
+  return /\?\s*$/.test(t) || EMOJI.test(linha) || OBSERVACAO.test(t) || ABERTURA_DE_CONVERSA.test(t) || FECHO_CONVERSA.test(t) || QUER_MUDAR.test(t);
+}
+
+// Tira do fim do documento o que é conversa com o cliente. Em 09/12/2026 a observação e o "Quer ajustar
+// alguma coisa?" foram parar dentro do contrato em PDF.
+function separarFecho(corpo: string): { corpo: string; depois: string } {
+  const fecho: string[] = [];
+  // Depois da linha de assinatura, a primeira linha de conversa encerra o documento.
+  const linhas = corpo.split("\n");
+  let assinatura = -1;
+  linhas.forEach((l, i) => { if (ASSINATURA.test(l) && !/cl[áa]usula/i.test(l) && i > linhas.length / 2) assinatura = i; });
+  if (assinatura >= 0) {
+    const corte = linhas.findIndex((l, i) => i > assinatura && linhaDeConversa(l));
+    if (corte > 0) { fecho.push(linhas.slice(corte).join("\n").trim()); corpo = linhas.slice(0, corte).join("\n"); }
+  }
+  for (;;) {
+    const separador = /\n\s*-{3,}\s*\n(?![\s\S]*\n\s*-{3,}\s*\n)([\s\S]*)$/.exec(corpo);
+    if (separador && pareceFecho(separador[1]!)) {
+      fecho.unshift(separador[1]!.trim());
+      corpo = corpo.slice(0, separador.index);
+      continue;
+    }
+    const blocos = corpo.replace(/\n\s*-{3,}\s*$/, "").trimEnd().split(/\n\s*\n/);
+    const ultimo = blocos[blocos.length - 1]!;
+    const inicio = inicioLimpo(ultimo);
+    const conversa = ultimo.length <= 900 && !ASSINATURA.test(ultimo) && !/^CL[ÁA]USULA/i.test(inicio) && (
+      EMOJI.test(ultimo) || FECHO_CONVERSA.test(ultimo) || QUER_MUDAR.test(ultimo) || /\?\s*$/.test(ultimo) && !/^\d+[.)]/.test(inicio) ||
+      // "Observação" pode ser do próprio documento (recibo): só sai se fala com o cliente ou se já havia conversa depois.
+      OBSERVACAO.test(inicio) && (fecho.length > 0 || FALA_COM_CLIENTE.test(ultimo)));
+    if (blocos.length < 2 || !conversa) break;
+    fecho.unshift(blocos.pop()!.trim());
+    corpo = blocos.join("\n\n");
+  }
+  return { corpo, depois: fecho.filter(Boolean).join("\n\n") };
+}
+
+const CLAUSULA = /CL[ÁA]USULA\s+(?:\d|PRIMEIRA|SEGUNDA|TERCEIRA|QUARTA|QUINTA|SEXTA|S[ÉE]TIMA|OITAVA|NONA|D[ÉE]CIMA)|^[\s*#]*(?:\d+\s*[.ºª)]|[IVX]+\s*[-–.])\s*[-–.]?\s*(?:DO|DA|DAS|DOS|DE)\s+[A-ZÀ-Ú]/gim;
+const contarClausulas = (t: string) => (t.match(CLAUSULA) ?? []).length;
+// Título sem destaque nenhum ("Contrato de compra e venda de veículo"): só vale se vierem cláusulas depois.
+const TITULO_SIMPLES = /^(?:contrato|termo|recibo|distrato|acordo|declara[çc][ãa]o|notifica[çc][ãa]o|procura[çc][ãa]o|instrumento|promessa|aditivo) (?:de|da|do|particular|extrajudicial)\b[^.,:;?!]*$/i;
+
 // Separa, na resposta da redação, o documento em si do texto de conversa em volta ("Segue o recibo em
-// PDF. Aqui está o texto:" antes; "Qualquer ajuste, me avisa" depois). Em 24/11/2026 o recibo (660
-// caracteres) e o contrato ("Perfeito! Contrato pronto, Luiz. Aqui está o texto:" + 4 mil caracteres)
-// saíram só em texto, o primeiro por ser curto e o segundo por começar com frase de conversa, e o
-// modelo ainda escreveu "segue o recibo em PDF" sem PDF nenhum. O documento começa no título.
+// PDF. Aqui está o texto:" antes; "Qualquer ajuste, me avisa" depois). Com as marcas, o documento é o que está
+// entre elas; sem marcas (mensagens antigas ou modelo que esqueceu), começa no título.
 export function extrairDocumento(texto: string): DocumentoExtraido | null {
-  const linhas = texto.replace(/\r/g, "").split("\n");
-  const inicio = linhas.findIndex(linhaDeTitulo);
-  if (inicio < 0) return null;
-  const antes = linhas.slice(0, inicio).filter(l => !/^\s*-{3,}\s*$/.test(l)).join("\n").trim();
-  let corpo = linhas.slice(inicio);
-  let depois = "";
-  // Fecho de conversa depois de um separador "---" ou como último parágrafo curto com pergunta.
-  const separador = corpo.map((l, i) => (/^\s*-{3,}\s*$/.test(l) ? i : -1)).filter(i => i > 0).pop();
-  if (separador !== undefined && pareceFecho(corpo.slice(separador + 1).join("\n"))) {
-    depois = corpo.slice(separador + 1).join("\n").trim();
-    corpo = corpo.slice(0, separador);
-  } else {
-    const paragrafos = corpo.join("\n").split(/\n\s*\n/);
-    const ultimo = paragrafos[paragrafos.length - 1] ?? "";
-    if (paragrafos.length > 1 && /\?/.test(ultimo) && ultimo.length <= 300 && !/CL[ÁA]USULA|^\s*\d+[.)]/i.test(ultimo)) {
-      depois = ultimo.trim();
-      corpo = paragrafos.slice(0, -1).join("\n\n").split("\n");
+  const t = texto.replace(/\r/g, "");
+  const inicio = MARCA_INICIO.exec(t);
+  if (inicio) {
+    const resto = t.slice(inicio.index + inicio[0].length);
+    const fim = MARCA_FIM.exec(resto);
+    const { corpo, depois } = separarFecho((fim ? resto.slice(0, fim.index) : resto).trim());
+    const documento = limparDocumento(semMarcas(corpo));
+    if (documento.length >= 150) {
+      const antes = semMarcas(t.slice(0, inicio.index)).replace(/^\s*-{3,}\s*$/gm, "").trim();
+      const fora = fim ? semMarcas(resto.slice(fim.index + fim[0].length)).replace(/^\s*-{3,}\s*$/gm, "").trim() : "";
+      return { documento, titulo: limparMarcas(tituloDoDocumento(documento)), antes, depois: [depois, fora].filter(Boolean).join("\n\n") };
     }
   }
-  // Fecho sem pergunta e sem "---" ("É só preencher e me avisar! 😊"): um emoji ali fazia o contrato inteiro
-  // ser recusado, e o "gera o PDF" seguinte não achava documento nenhum.
-  const blocos = corpo.join("\n").split(/\n\s*\n/);
-  const fecho: string[] = [];
-  while (blocos.length > 1 && blocos[blocos.length - 1]!.length <= 500 && !/_{4,}|CL[ÁA]USULA/i.test(blocos[blocos.length - 1]!) && (EMOJI.test(blocos[blocos.length - 1]!) || FECHO_CONVERSA.test(blocos[blocos.length - 1]!))) fecho.unshift(blocos.pop()!.trim());
-  if (fecho.length) { depois = [...fecho, depois].filter(Boolean).join("\n\n"); corpo = blocos.join("\n\n").split("\n"); }
-  let documento = corpo.join("\n").replace(/^\s*-{3,}\s*$/gm, "").trim();
-  if (documento.length < 300) return null;
-  const clausulas = (documento.match(/CL[ÁA]USULA\s+(?:\d|PRIMEIRA|SEGUNDA|TERCEIRA|QUARTA|QUINTA|SEXTA|S[ÉE]TIMA|OITAVA|NONA|D[ÉE]CIMA)|^\s*(\d+[.ºª]|[IVX]+\s*[-–.])\s*(DO|DA|DAS|DOS|DE)\s+[A-ZÀ-Ú]/gim) ?? []).length;
+  return extrairPeloTitulo(semMarcas(t));
+}
+
+const limparDocumento = (t: string) => t.replace(/^\s*-{3,}\s*$/gm, "").replace(new RegExp(`${EMOJI.source}\\uFE0F?`, "gu"), "").trim();
+
+function extrairPeloTitulo(texto: string): DocumentoExtraido | null {
+  const linhas = texto.split("\n");
+  let inicio = linhas.findIndex(linhaDeTitulo);
+  const simples = linhas.findIndex(l => l.length <= 90 && TITULO_SIMPLES.test(inicioLimpo(l)));
+  if (simples >= 0 && (inicio < 0 || simples < inicio) && contarClausulas(linhas.slice(simples).join("\n")) >= 2) inicio = simples;
+  if (inicio < 0) return null;
+  const antes = linhas.slice(0, inicio).filter(l => !/^\s*-{3,}\s*$/.test(l)).join("\n").trim();
+  const { corpo, depois } = separarFecho(linhas.slice(inicio).join("\n"));
+  const clausulas = contarClausulas(corpo);
   // Emoji solto num contrato com cláusulas (⚠️, ☐) só sai do texto; sem cláusulas, é conversa.
-  if (EMOJI.test(documento)) {
-    if (clausulas < 2) return null;
-    documento = documento.replace(new RegExp(`${EMOJI.source}\\uFE0F?`, "gu"), "");
-  }
+  if (EMOJI.test(corpo) && clausulas < 2) return null;
+  const documento = limparDocumento(corpo);
+  if (documento.length < 300) return null;
   // Documento curto (recibo, declaração) precisa terminar sem pergunta; com cláusulas, vale sempre.
   if (clausulas < 2 && /\?/.test(documento.slice(-200))) return null;
-  return { documento, titulo: limparMarcas(linhas[inicio]!), antes, depois };
+  return { documento, titulo: inicioLimpo(linhas[inicio]!), antes, depois };
+}
+
+// Resposta com cara de contrato inteiro que a extração não conseguiu separar.
+export function contratoNaoSeparado(texto: string): boolean {
+  return texto.length >= 1000 && contarClausulas(texto) >= 3 && TITULO_DOCUMENTO.test(texto) && extrairDocumento(texto) === null;
 }
 
 export function pareceDocumentoPronto(texto: string): boolean {

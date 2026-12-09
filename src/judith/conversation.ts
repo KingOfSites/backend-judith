@@ -17,7 +17,7 @@ import { createHash } from "node:crypto";
 import { AREAS, Area } from "../knowledge/areas.js";
 import { ehMesmaDuvida } from "./cota-duvida.js";
 import { Leitura, LeituraCodigo, MENSAGEM_LEITURA, montarMensagemComDocumento } from "./leitura.js";
-import { DocumentoExtraido, extrairDocumento, gerarPdf, nomeDoArquivo } from "./pdf.js";
+import { contratoNaoSeparado, DocumentoExtraido, extrairDocumento, gerarPdf, nomeDoArquivo, semMarcas } from "./pdf.js";
 import type { Citacao } from "../evolution/types.js";
 import {
   confirmacaoPendente, confirmarCancelamento, desistirCancelamento, desistirExclusaoDados, iniciarCancelamento,
@@ -64,7 +64,7 @@ async function getOrCreateActiveSession(userId: string) {
   return prisma.session.create({ data: { userId } });
 }
 
-type TurnoSalvo = ChatTurn & { createdAt?: Date; funcao?: string; clarify?: boolean; novoDocumento?: boolean };
+type TurnoSalvo = ChatTurn & { createdAt?: Date; funcao?: string; clarify?: boolean; novoDocumento?: boolean; meta?: unknown };
 
 async function loadHistory(sessionId: string): Promise<TurnoSalvo[]> {
   const recent = await prisma.message.findMany({
@@ -82,6 +82,7 @@ async function loadHistory(sessionId: string): Promise<TurnoSalvo[]> {
         role: m.role === MessageRole.USER ? ("user" as const) : ("assistant" as const),
         content: m.content,
         createdAt: m.createdAt,
+        meta: m.meta,
         ...(typeof meta.funcao === "string" ? { funcao: meta.funcao } : {}),
         ...(meta.clarify === true ? { clarify: true } : {}),
         ...(meta.novoDocumento === true ? { novoDocumento: true } : {}),
@@ -97,27 +98,37 @@ function historicoDoDocumento(history: TurnoSalvo[]): TurnoSalvo[] {
   return i < 0 ? history : history.slice(i > 0 && history[i - 1]!.role === "user" ? i - 1 : i);
 }
 
+type DocumentoSalvo = { titulo: string; texto: string };
+
+// O documento separado fica gravado na mensagem; mensagem antiga, sem ele, é lida de novo.
+function documentoDaMensagem(m: { content: string; meta?: unknown }): DocumentoExtraido | null {
+  const salvo = m.meta && typeof m.meta === "object" ? (m.meta as { documento?: Partial<DocumentoSalvo> }).documento : undefined;
+  if (typeof salvo?.texto === "string" && typeof salvo.titulo === "string") return { documento: salvo.texto, titulo: salvo.titulo, antes: "", depois: "" };
+  return extrairDocumento(m.content);
+}
+
 // Último documento que a JUDITH redigiu para este cliente: nesta sessão ou nas últimas 72 h. Resposta de
 // análise e de dúvida não conta, mesmo citando cláusulas.
 async function ultimoDocumento(userId: string, sessionId: string, history: TurnoSalvo[]): Promise<DocumentoExtraido | null> {
-  const achar = (itens: { content: string; funcao?: string }[]): DocumentoExtraido | null => {
+  // Para (null) em vez de seguir para trás quando o documento mais novo ainda não saiu ou não deu para separar:
+  // em 09/12/2026 o PDF saiu com o contrato de dois dias antes. Sem documento, o modelo escreve de novo.
+  const achar = (itens: { content: string; meta?: unknown }[]): DocumentoExtraido | null | undefined => {
     for (const m of itens) {
-      if (m.funcao && m.funcao !== "redacao") continue;
-      const d = extrairDocumento(m.content);
+      const meta = (m.meta && typeof m.meta === "object" ? m.meta : {}) as { funcao?: unknown; documento?: DocumentoSalvo; abriuDocumento?: unknown };
+      if (meta.funcao && meta.funcao !== "redacao") continue;
+      const d = documentoDaMensagem(m);
       if (d) return d;
+      if (meta.abriuDocumento === true || contratoNaoSeparado(m.content)) return null;
     }
-    return null;
+    return undefined;
   };
   const naJanela = achar([...history].reverse().filter(h => h.role === "assistant"));
-  if (naJanela) return naJanela;
+  if (naJanela !== undefined) return naJanela;
   const antigas = await prisma.message.findMany({
     where: { role: MessageRole.ASSISTANT, OR: [{ sessionId }, { session: { userId }, createdAt: { gte: new Date(Date.now() - PENDENTE_DOCUMENTO_MIN * 60_000) } }] },
     orderBy: { createdAt: "desc" }, take: 40, select: { content: true, meta: true },
   }).catch(() => []);
-  return achar(antigas.map(m => {
-    const funcao = m.meta && typeof m.meta === "object" ? (m.meta as { funcao?: unknown }).funcao : undefined;
-    return { content: m.content, ...(typeof funcao === "string" ? { funcao } : {}) };
-  }));
+  return achar(antigas) ?? null;
 }
 
 // O modelo escreve "o PDF foi gerado e enviado" sem ter como anexar nada (09/12/2026).
@@ -420,7 +431,7 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
       pausaMin,
       pedidoNovo,
       arquivoNovo: Boolean(anexoLido && temDocumentoParaAnalise(texto, anexoLido.leitura)),
-      documentoEntregue: historyDoc.some(h => h.role === "assistant" && h.funcao === "redacao" && extrairDocumento(h.content) !== null),
+      documentoEntregue: historyDoc.some(h => h.role === "assistant" && h.funcao === "redacao" && documentoDaMensagem(h) !== null),
       ultimaFuncao: [...history].reverse().find(h => h.role === "assistant")?.funcao ?? null,
       lerIntencao: async () => {
         const lida = await classificarIntencao(regras.config, texto, history);
@@ -554,6 +565,8 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
   }
 
   const documentoNovo = Boolean(plano?.novoDocumento) && !manterConversa;
+  // Começo de um documento: o "gera o PDF" seguinte não pode voltar para o contrato anterior a este ponto.
+  const abriuDocumento = route.funcao === "redacao" && Boolean(plano) && (Boolean(plano?.novoDocumento) || Boolean(plano?.trocouDeFluxo) || !session.fluxo) && (pedidoNovo || !/\bpdf\b/i.test(texto));
   let result;
   try {
     result = await askJudith({
@@ -590,11 +603,14 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
   let entregaEmTexto = false;
   let mensagemEntregaTexto: string | undefined;
   let pdfDeRespostaAnterior = false;
+  let documentoSalvo: DocumentoSalvo | undefined;
   if (route.funcao === "redacao") {
     // O documento é separado do texto de conversa em volta (extrairDocumento). Se a resposta não traz
     // documento mas o cliente pediu o PDF ("manda o PDF"), vale o último documento que a JUDITH escreveu
     // nesta sessão. Em 24/11 o modelo respondeu "Claro! O PDF está pronto" e nada chegou.
     let extraido = extrairDocumento(result.text);
+    if (extraido) documentoSalvo = { titulo: extraido.titulo, texto: extraido.documento };
+    result = { ...result, text: semMarcas(result.text) };
     if (!extraido && /\bpdf\b/i.test(texto) && !pediuEmTexto(texto)) {
       // Pedido de documento novo não reaproveita o anterior: sairia o PDF do contrato errado.
       const anterior = plano?.novoDocumento || pedidoNovo ? null : await ultimoDocumento(user.id, session.id, historyDoc);
@@ -649,6 +665,8 @@ export async function handleInbound(input: HandleInput): Promise<HandleOutput> {
           cobrou: cobrar,
           cotaMotivo,
           ...(documentoNovo ? { novoDocumento: true } : {}),
+          ...(abriuDocumento ? { abriuDocumento: true } : {}),
+          ...(documentoSalvo ? { documento: documentoSalvo } : {}),
           intencao: intencao.valor,
           intencaoOrigem: intencao.origem,
           ...(result.tentativas ? { tentativas: result.tentativas } : {}),

@@ -9,6 +9,7 @@ import { verifySupport, SUPPORT_POLICY_VERSION, fechamentoConversacional, pergun
 import { KnowledgeSearchError } from "../knowledge/errors.js";
 import type { Area } from "../knowledge/areas.js";
 import { GROUNDED_GENERATION_VERSION, montarPoliticaDuvida } from "../knowledge/generation.js";
+import { REGRA_MARCAS_DOCUMENTO } from "./pdf.js";
 import { carregarRegras } from "../regras/repository.js";
 import { blocoDizerODireito, buscarDizerODireito, dizerODireitoHabilitado } from "../knowledge/dizerodireito.js";
 import { CitacaoRemovida, removerCitacoesSemFonte } from "../knowledge/citacoes.js";
@@ -149,7 +150,8 @@ export async function askJudith(input: AskInput): Promise<AskOutput> {
       Object.assign(audit, { dizerODireito: apoio.map(a => a.url) });
     }
   }
-  system.push({ type: "text", text: userProfileBlock(input.user) });
+  // A regra das marcas vai junto do perfil, fora do cache: os blocos cacheados ficam iguais.
+  system.push({ type: "text", text: input.funcao === "redacao" ? `${userProfileBlock(input.user)}\n\n${REGRA_MARCAS_DOCUMENTO}` : userProfileBlock(input.user) });
   let liberadas: string[] = [];
   if (context) {
     // Orientação editável no Admin; sem ela (ou com o banco fora), vale a reserva do código.
