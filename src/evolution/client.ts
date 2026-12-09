@@ -83,6 +83,23 @@ export async function sendDocument(
   toNumber: string,
   arquivo: { base64: string; fileName: string; mimetype?: string; caption?: string }
 ): Promise<string | null> {
+  // Mesma nova tentativa do texto, só em 5xx: depois de um tempo esgotado o arquivo pode ter saído, e repetir
+  // mandaria o contrato duas vezes.
+  for (let tentativa = 0; ; tentativa++) {
+    try {
+      return await enviarDocumento(toNumber, arquivo);
+    } catch (error) {
+      const espera = ESPERAS_NOVA_TENTATIVA_MS[tentativa];
+      if (espera === undefined || !(error instanceof Error) || !/HTTP 5\d\d/.test(error.message)) throw error;
+      await new Promise(r => setTimeout(r, espera));
+    }
+  }
+}
+
+async function enviarDocumento(
+  toNumber: string,
+  arquivo: { base64: string; fileName: string; mimetype?: string; caption?: string }
+): Promise<string | null> {
   const metadata = { instance: env.EVOLUTION_INSTANCE, recipientLast4: toNumber.slice(-4), fileName: arquivo.fileName, bytes: Math.floor(arquivo.base64.length * 0.75) };
   try {
     const response = await http.post(`/message/sendMedia/${env.EVOLUTION_INSTANCE}`, {

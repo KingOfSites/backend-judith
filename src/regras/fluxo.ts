@@ -8,6 +8,7 @@
 
 import { classificarTipo, classificarTurno, TurnoAnterior } from "./classificador.js";
 import { acharTipo, desvioDaRedacao, FuncaoDocumento, montarPacote, Pacote, TIPO_OUTRO } from "./pacote.js";
+import { dizQueEOutro } from "./pedido.js";
 import type { RegrasSnapshot } from "./repository.js";
 
 // Turnos seguidos fora do fluxo antes de ele expirar sozinho (spec §5).
@@ -38,6 +39,8 @@ export type PlanoTurno = {
   proximoEstado: EstadoFluxo;
   motivo: string;
   trocouDeFluxo: boolean;
+  // Outro documento dentro da mesma sessão: tipo reclassificado, cota nova e histórico do anterior fora.
+  novoDocumento?: boolean;
   // Redação que consulta a base com o relato do cliente (ex.: petição de Juizado).
   consultaBase: boolean;
 };
@@ -63,13 +66,20 @@ export async function planejarTurno(input: {
   // de mim?" foi respondido pelo modelo de análise com regras de locação. Resposta de coleta sem "?" ("o nome
   // é João") continua no documento.
   ultimaFuncao?: string | null;
+  // "faz um contrato de...": ordem explícita de documento novo (regras/pedido.ts).
+  pedidoNovo?: boolean;
+  // Arquivo com texto de documento: o tipo sai dele, não da conversa.
+  arquivoNovo?: boolean;
+  // O documento em andamento já foi entregue (então pedido do mesmo tipo é mais um documento).
+  documentoEntregue?: boolean;
 }): Promise<PlanoTurno> {
-  const { snapshot, estado, funcaoRoteada, texto, anteriores, pausaMin = 0, lerIntencao, ultimaFuncao } = input;
+  const { snapshot, estado, funcaoRoteada, texto, anteriores, pausaMin = 0, lerIntencao, ultimaFuncao, arquivoNovo = false, documentoEntregue = false } = input;
   const aberto = fluxoValido(estado.fluxo);
 
   let funcao: "duvida" | FuncaoDocumento;
   let motivo: string;
   let encerraDepois = false;
+  let pedidoNovo = input.pedidoNovo ?? false;
 
   if (funcaoRoteada !== "duvida") {
     funcao = funcaoRoteada;
@@ -84,7 +94,8 @@ export async function planejarTurno(input: {
       turno = "nova_duvida";
       motivo += `; após ${Math.floor(pausaMin)} min parado a intenção é dúvida, vira dúvida nova`;
     }
-    if (turno === "redacao" || turno === "analise") funcao = turno;
+    if (turno === "novo_documento") { funcao = "redacao"; pedidoNovo = true; }
+    else if (turno === "redacao" || turno === "analise") funcao = turno;
     else if (turno === "nova_duvida") funcao = "duvida";
     else { funcao = aberto; encerraDepois = turno === "abandona"; }
   } else {
@@ -105,7 +116,22 @@ export async function planejarTurno(input: {
   // O tipo é do documento, não do fluxo: na troca análise → redação ele é mantido.
   let tipo = aberto ? estado.fluxoTipo : null;
   let novoDocumento = false;
-  if (funcaoRoteada !== "duvida" && mesmoFluxo) {
+  if (aberto && pedidoNovo && funcao === "redacao") {
+    // As 72 h valem para responder a coleta ou ajustar o MESMO documento. Pedido novo é classificado sem a
+    // conversa anterior, que puxava o tipo do primeiro documento (09/12/2026).
+    let classificado = (await classificarTipo(snapshot, texto, [])).tipo;
+    if (classificado === TIPO_OUTRO && mesmoFluxo) classificado = (await classificarTipo(snapshot, texto, anteriores)).tipo;
+    // Mesmo tipo, nada entregue ainda e sem dizer que é outro: o cliente está repetindo o pedido, não cobra.
+    novoDocumento = !mesmoFluxo || classificado !== tipo || documentoEntregue || dizQueEOutro(texto);
+    tipo = classificado;
+  } else if (aberto && arquivoNovo) {
+    let classificado = (await classificarTipo(snapshot, texto, [])).tipo;
+    // Segunda página do mesmo contrato sozinha não diz o tipo: aí vale ler com a conversa.
+    if (classificado === TIPO_OUTRO && mesmoFluxo) classificado = (await classificarTipo(snapshot, texto, anteriores)).tipo;
+    novoDocumento = classificado !== TIPO_OUTRO && classificado !== tipo;
+    // Arquivo que não se encaixa em nenhum tipo fica sem ficha: ficha errada é pior que ficha nenhuma.
+    tipo = classificado;
+  } else if (funcaoRoteada !== "duvida" && mesmoFluxo) {
     // Pedido explícito com o mesmo fluxo aberto pode ser outro documento.
     const classificado = (await classificarTipo(snapshot, texto, anteriores)).tipo;
     if (classificado !== TIPO_OUTRO && classificado !== tipo) { tipo = classificado; novoDocumento = true; }
@@ -124,5 +150,5 @@ export async function planejarTurno(input: {
     : { fluxo: funcao, fluxoTipo: tipo, fluxoOcioso: 0, fluxoCobrado: true };
 
   const consultaBase = funcao === "redacao" && Boolean(acharTipo(snapshot, tipo)?.consultaBase);
-  return { funcao, tipo, pacote: montarPacote(snapshot, funcao, tipo), desvio: null, cobrar, proximoEstado, motivo, trocouDeFluxo, consultaBase };
+  return { funcao, tipo, pacote: montarPacote(snapshot, funcao, tipo), desvio: null, cobrar, proximoEstado, motivo: novoDocumento ? `${motivo}; documento novo` : motivo, trocouDeFluxo, novoDocumento, consultaBase };
 }

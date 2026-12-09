@@ -15,8 +15,8 @@ import type { RegrasSnapshot } from "./repository.js";
 const client = new Llm();
 
 export type TurnoAnterior = { role: "user" | "assistant"; content: string };
-export type Turno = "continua" | "redacao" | "analise" | "nova_duvida" | "abandona";
-const TURNOS: Turno[] = ["continua", "redacao", "analise", "nova_duvida", "abandona"];
+export type Turno = "continua" | "redacao" | "analise" | "nova_duvida" | "abandona" | "novo_documento";
+const TURNOS: Turno[] = ["continua", "redacao", "analise", "nova_duvida", "abandona", "novo_documento"];
 
 // Usado só enquanto o fundador não salvar o prompt dele pelo Admin.
 export const PROMPT_TIPO_RESERVA = `Voce e um classificador de TIPO DE DOCUMENTO para a assistente juridica JUDITH.
@@ -38,6 +38,11 @@ Valores validos:
 - abandona: o usuario desiste do fluxo ("deixa pra la", "nao precisa mais", "esquece").
 
 Se o fluxo aberto ja for o mesmo que o usuario pede, responda "continua".`;
+
+export const REGRA_DOCUMENTO_NOVO = `REGRA FIXA (vale acima das anteriores): existe tambem o valor "novo_documento".
+- novo_documento: o usuario pede que seja ESCRITO um documento DIFERENTE do que esta em andamento (outro contrato, outro negocio, outras partes).
+- Responder o que a JUDITH perguntou, mandar dados ou pedir ajuste no MESMO documento continua sendo "continua".
+- Pedido para fazer, montar ou escrever um documento NUNCA e "nova_duvida".`;
 
 function extrairJson(texto: string): Record<string, unknown> | null {
   const limpo = texto.replace(/```(?:json)?/gi, "").trim();
@@ -96,7 +101,9 @@ export async function classificarTipo(snapshot: RegrasSnapshot, texto: string, a
 
 export async function classificarTurno(snapshot: RegrasSnapshot, fluxoAberto: "redacao" | "analise", texto: string, anteriores: TurnoAnterior[] = []): Promise<Turno> {
   const base = snapshot.config.classificadorTurno?.trim() || PROMPT_TURNO_RESERVA;
-  const system = `${base}\n\nFluxo aberto agora: ${fluxoAberto === "redacao" ? "redacao de documento" : "analise de documento"}.`;
+  // Regra fixa, depois do prompt editável: em 09/12/2026 "faz um contrato de venda do meu carro" com uma
+  // locação aberta saiu como "continua" e como "nova_duvida".
+  const system = `${base}\n\nFluxo aberto agora: ${fluxoAberto === "redacao" ? "redacao de documento" : "analise de documento"}.\n\n${REGRA_DOCUMENTO_NOVO}`;
   const user = `${contexto(anteriores)}Mensagem a classificar:\n${texto.slice(0, 3000)}`;
 
   for (let tentativa = 0; tentativa < 2; tentativa++) {

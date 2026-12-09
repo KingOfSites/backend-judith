@@ -19,6 +19,8 @@ const ABERTURA_DE_CONVERSA = /^(oi|ol[áa]|opa|e a[íi]|bom dia|boa tarde|boa no
 const EMOJI = /[☀-➿\u{1F300}-\u{1FAFF}]/u;
 const limparMarcas = (linha: string) => linha.replace(/[#*_`>]/g, "").trim();
 
+const FECHO_CONVERSA = /\b(?:me avis[ae]|me fala|me diz|qualquer (?:ajuste|d[úu]vida|coisa)|se (?:voc[êe] )?quiser|posso (?:ajustar|mudar|incluir|gerar|montar|preparar)|quer que eu|[ée] s[óo] (?:revisar|preencher|me))\b/i;
+
 // Linha de título de documento: curta, com cara de documento e em destaque (maiúsculas, negrito ou título).
 function linhaDeTitulo(bruta: string): boolean {
   const t = limparMarcas(bruta);
@@ -62,9 +64,20 @@ export function extrairDocumento(texto: string): DocumentoExtraido | null {
       corpo = paragrafos.slice(0, -1).join("\n\n").split("\n");
     }
   }
-  const documento = corpo.join("\n").replace(/^\s*-{3,}\s*$/gm, "").trim();
-  if (documento.length < 300 || EMOJI.test(documento)) return null;
-  const clausulas = (documento.match(/CL[ÁA]USULA\s+\d|^\s*(\d+[.ºª]|[IVX]+\s*[-–.])\s*(DO|DA|DAS|DOS|DE)\s+[A-ZÀ-Ú]/gim) ?? []).length;
+  // Fecho sem pergunta e sem "---" ("É só preencher e me avisar! 😊"): um emoji ali fazia o contrato inteiro
+  // ser recusado, e o "gera o PDF" seguinte não achava documento nenhum.
+  const blocos = corpo.join("\n").split(/\n\s*\n/);
+  const fecho: string[] = [];
+  while (blocos.length > 1 && blocos[blocos.length - 1]!.length <= 500 && !/_{4,}|CL[ÁA]USULA/i.test(blocos[blocos.length - 1]!) && (EMOJI.test(blocos[blocos.length - 1]!) || FECHO_CONVERSA.test(blocos[blocos.length - 1]!))) fecho.unshift(blocos.pop()!.trim());
+  if (fecho.length) { depois = [...fecho, depois].filter(Boolean).join("\n\n"); corpo = blocos.join("\n\n").split("\n"); }
+  let documento = corpo.join("\n").replace(/^\s*-{3,}\s*$/gm, "").trim();
+  if (documento.length < 300) return null;
+  const clausulas = (documento.match(/CL[ÁA]USULA\s+(?:\d|PRIMEIRA|SEGUNDA|TERCEIRA|QUARTA|QUINTA|SEXTA|S[ÉE]TIMA|OITAVA|NONA|D[ÉE]CIMA)|^\s*(\d+[.ºª]|[IVX]+\s*[-–.])\s*(DO|DA|DAS|DOS|DE)\s+[A-ZÀ-Ú]/gim) ?? []).length;
+  // Emoji solto num contrato com cláusulas (⚠️, ☐) só sai do texto; sem cláusulas, é conversa.
+  if (EMOJI.test(documento)) {
+    if (clausulas < 2) return null;
+    documento = documento.replace(new RegExp(`${EMOJI.source}\\uFE0F?`, "gu"), "");
+  }
   // Documento curto (recibo, declaração) precisa terminar sem pergunta; com cláusulas, vale sempre.
   if (clausulas < 2 && /\?/.test(documento.slice(-200))) return null;
   return { documento, titulo: limparMarcas(linhas[inicio]!), antes, depois };
@@ -120,6 +133,8 @@ export async function gerarPdf(texto: string, opts: { titulo?: string; geradoEm?
       continue;
     }
     const semMarcas = linha.replace(/\*\*/g, "").trim();
+    // Linha de assinatura: no centro, em cima do nome de quem assina.
+    if (/^_{8,}$/.test(semMarcas)) { doc.font("Helvetica").fontSize(10.5).text(semMarcas, { align: "center" }); continue; }
     if (semMarcas.length <= 80 && semMarcas === semMarcas.toUpperCase() && /[A-ZÀ-Ú]{3}/.test(semMarcas)) {
       doc.font("Helvetica-Bold").fontSize(11).text(semMarcas, { align: "center" });
       doc.moveDown(0.3);

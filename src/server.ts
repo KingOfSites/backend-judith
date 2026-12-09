@@ -205,8 +205,7 @@ const filaJudith = new FilaPorNumero<ItemFila>(env.JUNTAR_MENSAGENS_MS, async (w
           await sendDocument(parsed.whatsappNumber, { base64: result.documento.pdf.toString("base64"), fileName: result.documento.fileName, caption: result.documento.mensagemEntrega });
         } catch (err) {
           app.log.error({ err }, "judith.documento.envio.fail");
-          const texto = await getUltimaResposta(result.sessionId);
-          if (texto) await sendText(parsed.whatsappNumber, texto);
+          await sendText(parsed.whatsappNumber, result.documento.texto);
           await sendText(parsed.whatsappNumber, result.documento.mensagemEntrega);
         }
       }
@@ -218,13 +217,6 @@ const filaJudith = new FilaPorNumero<ItemFila>(env.JUNTAR_MENSAGENS_MS, async (w
     await sendText(whatsappNumber, texto || MENSAGEM_FALHA_TECNICA_RESERVA).catch(() => undefined);
   }
 }, (numero, err) => app.log.error({ err, user: numero }, "judith.fila.fail"));
-
-async function getUltimaResposta(sessionId?: string): Promise<string | null> {
-  if (!sessionId) return null;
-  const { prisma } = await import("./db/client.js");
-  const m = await prisma.message.findFirst({ where: { sessionId, role: "ASSISTANT" }, orderBy: { createdAt: "desc" } });
-  return m?.content ?? null;
-}
 
 const start = async () => {
   try {

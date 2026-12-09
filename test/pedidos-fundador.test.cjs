@@ -356,7 +356,9 @@ test('"manda o PDF": a resposta sem documento reaproveita o último documento es
   const r = await enviar('manda o PDF também');
   assert.ok(r.documento, 'PDF do recibo anterior');
   assert.equal(r.documento.titulo, 'RECIBO');
-  assert.deepEqual(r.replies, ['Claro! O PDF está pronto. Deixei o endereço do Carlos como [A PREENCHER].']);
+  assert.deepEqual(r.replies, [], 'só o arquivo: desde 09/12/2026 o pedido de PDF não passa pelo modelo');
+  assert.equal(state.asks.length, 0);
+  assert.equal(state.usos.length, 0);
   assert.equal(state.messages.at(-1).meta.pdfDe, 'resposta anterior');
 
   // Sem pedido de PDF, resposta sem documento segue em texto.
